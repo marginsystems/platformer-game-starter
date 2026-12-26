@@ -1,0 +1,518 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="UTF-8" />
+    <meta
+      name="viewport"
+      content="width=device-width, initial-scale=1.0, maximum-scale=1.0, user-scalable=no, viewport-fit=cover"
+    />
+    <title>Skyhop Starter</title>
+    <link
+      rel="icon"
+      type="image/svg+xml"
+      href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 64 64'%3E%3Crect width='64' height='64' rx='16' fill='%230284c7'/%3E%3Cpolygon points='32,8 50,32 32,56 14,32' fill='%23fbbf24' stroke='%23fef3c7' stroke-width='3'/%3E%3C/svg%3E"
+    />
+    <style>
+      :root {
+        --accent: #f59e0b;
+        --accent-bright: #fbbf24;
+        --cyan: #06b6d4;
+        --panel-bg: rgba(15, 23, 42, 0.56);
+        --panel-border: rgba(255, 255, 255, 0.28);
+        --text-main: #f8fafc;
+        --text-muted: #dbeafe;
+        --shadow: 0 12px 32px rgba(15, 23, 42, 0.28);
+      }
+
+      * {
+        box-sizing: border-box;
+        -webkit-tap-highlight-color: transparent;
+      }
+
+      html,
+      body {
+        margin: 0;
+        padding: 0;
+        width: 100vw;
+        height: 100dvh;
+        overflow: hidden;
+        background: #38bdf8;
+        font-family: ui-rounded, "SF Pro Rounded", "Segoe UI", system-ui, -apple-system, sans-serif;
+        color: var(--text-main);
+        user-select: none;
+        touch-action: none;
+      }
+
+      #app {
+        position: relative;
+        width: 100vw;
+        height: 100dvh;
+        overflow: hidden;
+      }
+
+      #game-canvas {
+        display: block;
+        width: 100%;
+        height: 100%;
+        outline: none;
+      }
+
+      .hud {
+        position: absolute;
+        inset: 0;
+        pointer-events: none;
+        display: flex;
+        flex-direction: column;
+        justify-content: space-between;
+        padding: max(14px, env(safe-area-inset-top)) max(16px, env(safe-area-inset-right))
+          max(14px, env(safe-area-inset-bottom)) max(16px, env(safe-area-inset-left));
+      }
+
+      .hud-top {
+        display: flex;
+        align-items: flex-start;
+        justify-content: space-between;
+        gap: 12px;
+      }
+
+      .hud-group {
+        display: flex;
+        flex-wrap: wrap;
+        align-items: center;
+        gap: 8px;
+      }
+
+      .pill {
+        display: inline-flex;
+        align-items: center;
+        gap: 8px;
+        padding: 7px 13px;
+        border-radius: 999px;
+        background: var(--panel-bg);
+        border: 1px solid var(--panel-border);
+        backdrop-filter: blur(10px);
+        -webkit-backdrop-filter: blur(10px);
+        box-shadow: var(--shadow);
+        font-size: 13px;
+        font-weight: 700;
+        letter-spacing: 0.02em;
+        line-height: 1.1;
+      }
+
+      .pill-label {
+        font-size: 10px;
+        font-weight: 800;
+        text-transform: uppercase;
+        letter-spacing: 0.09em;
+        color: var(--text-muted);
+        opacity: 0.85;
+      }
+
+      .pill-value {
+        font-variant-numeric: tabular-nums;
+        color: #ffffff;
+      }
+
+      .pill-accent {
+        color: #fde68a;
+      }
+
+      .icon-btn {
+        pointer-events: auto;
+        cursor: pointer;
+        border: 1px solid var(--panel-border);
+        background: var(--panel-bg);
+        color: var(--text-main);
+        backdrop-filter: blur(10px);
+        -webkit-backdrop-filter: blur(10px);
+        box-shadow: var(--shadow);
+        border-radius: 999px;
+        height: 36px;
+        padding: 0 13px;
+        font-family: inherit;
+        font-size: 12px;
+        font-weight: 700;
+        letter-spacing: 0.03em;
+        display: inline-flex;
+        align-items: center;
+        gap: 6px;
+        transition: transform 120ms ease, background 120ms ease, border-color 120ms ease;
+      }
+
+      .icon-btn:hover {
+        background: rgba(15, 23, 42, 0.74);
+        border-color: rgba(255, 255, 255, 0.5);
+        transform: translateY(-1px);
+      }
+
+      .icon-btn:active {
+        transform: scale(0.96);
+      }
+
+      .toast {
+        position: absolute;
+        top: 66px;
+        left: 50%;
+        transform: translateX(-50%) translateY(-8px);
+        padding: 8px 16px;
+        border-radius: 999px;
+        background: rgba(15, 23, 42, 0.72);
+        border: 1px solid rgba(253, 230, 138, 0.55);
+        color: #fef3c7;
+        font-size: 13px;
+        font-weight: 800;
+        letter-spacing: 0.04em;
+        opacity: 0;
+        transition: opacity 200ms ease, transform 200ms ease;
+        pointer-events: none;
+        white-space: nowrap;
+      }
+
+      .toast.visible {
+        opacity: 1;
+        transform: translateX(-50%) translateY(0);
+      }
+
+      .overlay {
+        position: absolute;
+        inset: 0;
+        display: flex;
+        align-items: center;
+        justify-content: center;
+        padding: 20px;
+        background: radial-gradient(circle at center, rgba(14, 165, 233, 0.08), rgba(15, 23, 42, 0.28));
+        pointer-events: auto;
+        transition: opacity 200ms ease;
+      }
+
+      .overlay.hidden {
+        opacity: 0;
+        pointer-events: none;
+      }
+
+      .card {
+        width: min(440px, 92vw);
+        padding: 26px 28px;
+        border-radius: 24px;
+        background: rgba(15, 23, 42, 0.68);
+        border: 1px solid rgba(255, 255, 255, 0.3);
+        backdrop-filter: blur(14px);
+        -webkit-backdrop-filter: blur(14px);
+        box-shadow: 0 24px 60px rgba(15, 23, 42, 0.42);
+        text-align: center;
+      }
+
+      .badge {
+        display: inline-block;
+        padding: 4px 12px;
+        border-radius: 999px;
+        background: rgba(245, 158, 11, 0.22);
+        border: 1px solid rgba(251, 191, 36, 0.55);
+        color: #fde68a;
+        font-size: 11px;
+        font-weight: 800;
+        text-transform: uppercase;
+        letter-spacing: 0.12em;
+        margin-bottom: 10px;
+      }
+
+      .card h1 {
+        margin: 0 0 8px;
+        font-size: clamp(28px, 5vw, 38px);
+        line-height: 1.08;
+        letter-spacing: -0.02em;
+        color: #ffffff;
+        text-shadow: 0 3px 16px rgba(14, 165, 233, 0.35);
+      }
+
+      .card p {
+        margin: 0 0 18px;
+        font-size: 14px;
+        line-height: 1.48;
+        color: #e2e8f0;
+      }
+
+      .stats-row {
+        display: grid;
+        grid-template-columns: repeat(3, 1fr);
+        gap: 8px;
+        margin: 0 0 18px;
+      }
+
+      .stat-box {
+        padding: 10px 8px;
+        border-radius: 14px;
+        background: rgba(255, 255, 255, 0.08);
+        border: 1px solid rgba(255, 255, 255, 0.14);
+      }
+
+      .stat-box .k {
+        display: block;
+        font-size: 10px;
+        font-weight: 800;
+        text-transform: uppercase;
+        letter-spacing: 0.08em;
+        color: #bae6fd;
+        margin-bottom: 3px;
+      }
+
+      .stat-box .v {
+        display: block;
+        font-size: 18px;
+        font-weight: 800;
+        font-variant-numeric: tabular-nums;
+        color: #ffffff;
+      }
+
+      .btn-row {
+        display: flex;
+        align-items: center;
+        justify-content: center;
+        gap: 10px;
+        flex-wrap: wrap;
+      }
+
+      .btn-primary {
+        cursor: pointer;
+        border: none;
+        border-radius: 999px;
+        padding: 13px 32px;
+        background: linear-gradient(135deg, #fbbf24, #f59e0b);
+        color: #0f172a;
+        font-family: inherit;
+        font-size: 16px;
+        font-weight: 900;
+        letter-spacing: 0.03em;
+        box-shadow: 0 10px 24px rgba(245, 158, 11, 0.42);
+        transition: transform 130ms ease, filter 130ms ease;
+      }
+
+      .btn-primary:hover {
+        filter: brightness(1.06);
+        transform: translateY(-1px);
+      }
+
+      .btn-primary:active {
+        transform: scale(0.97);
+      }
+
+      .btn-secondary {
+        cursor: pointer;
+        border: 1px solid rgba(255, 255, 255, 0.3);
+        border-radius: 999px;
+        padding: 11px 20px;
+        background: rgba(255, 255, 255, 0.12);
+        color: #f8fafc;
+        font-family: inherit;
+        font-size: 14px;
+        font-weight: 700;
+        transition: transform 130ms ease, background 130ms ease;
+      }
+
+      .btn-secondary:hover {
+        background: rgba(255, 255, 255, 0.2);
+      }
+
+      .keys-hint {
+        margin-top: 16px;
+        font-size: 12px;
+        color: #cbd5e1;
+        display: flex;
+        flex-wrap: wrap;
+        justify-content: center;
+        gap: 8px 14px;
+      }
+
+      .keys-hint kbd {
+        display: inline-block;
+        padding: 2px 6px;
+        border-radius: 6px;
+        background: rgba(255, 255, 255, 0.14);
+        border: 1px solid rgba(255, 255, 255, 0.25);
+        font-family: inherit;
+        font-size: 11px;
+        font-weight: 800;
+        color: #ffffff;
+      }
+
+      .hud-bottom-hint {
+        align-self: flex-start;
+        font-size: 11px;
+        font-weight: 700;
+        color: rgba(248, 250, 252, 0.9);
+        background: rgba(15, 23, 42, 0.42);
+        border: 1px solid rgba(255, 255, 255, 0.2);
+        padding: 5px 11px;
+        border-radius: 999px;
+        backdrop-filter: blur(8px);
+      }
+
+      .touch-controls {
+        position: absolute;
+        inset: auto 0 0 0;
+        display: none;
+        align-items: flex-end;
+        justify-content: space-between;
+        padding: 0 max(16px, env(safe-area-inset-right)) max(18px, env(safe-area-inset-bottom))
+          max(16px, env(safe-area-inset-left));
+        pointer-events: none;
+      }
+
+      .dpad {
+        pointer-events: auto;
+        display: grid;
+        grid-template-columns: repeat(3, 48px);
+        grid-template-rows: repeat(3, 48px);
+        gap: 6px;
+      }
+
+      .touch-btn {
+        pointer-events: auto;
+        border: 1px solid rgba(255, 255, 255, 0.36);
+        border-radius: 14px;
+        background: rgba(15, 23, 42, 0.52);
+        color: #ffffff;
+        font-family: inherit;
+        font-size: 16px;
+        font-weight: 900;
+        display: flex;
+        align-items: center;
+        justify-content: center;
+        backdrop-filter: blur(8px);
+        touch-action: none;
+      }
+
+      .touch-btn.active {
+        background: rgba(245, 158, 11, 0.72);
+        color: #0f172a;
+        border-color: #fde68a;
+      }
+
+      .jump-btn {
+        width: 82px;
+        height: 82px;
+        border-radius: 999px;
+        background: rgba(245, 158, 11, 0.78);
+        color: #0f172a;
+        font-size: 14px;
+        letter-spacing: 0.05em;
+        box-shadow: 0 10px 24px rgba(15, 23, 42, 0.35);
+      }
+
+      .jump-btn.active {
+        transform: scale(0.94);
+        background: #fde68a;
+      }
+
+      @media (pointer: coarse), (max-width: 820px) {
+        .touch-controls.active-mode {
+          display: flex;
+        }
+        .hud-bottom-hint {
+          display: none;
+        }
+      }
+    </style>
+  </head>
+  <body>
+    <div id="app">
+      <canvas id="game-canvas" aria-label="Skyhop Starter 3D Platformer"></canvas>
+
+      <div class="hud" aria-live="polite">
+        <div class="hud-top">
+          <div class="hud-group">
+            <div class="pill">
+              <span class="pill-label">Stage</span>
+              <span class="pill-value" id="hud-stage">1/3</span>
+            </div>
+            <div class="pill">
+              <span class="pill-label">Shards</span>
+              <span class="pill-value pill-accent" id="hud-shards">0/8</span>
+            </div>
+            <div class="pill">
+              <span class="pill-label">Score</span>
+              <span class="pill-value" id="hud-score">0</span>
+            </div>
+            <div class="pill">
+              <span class="pill-label">Time</span>
+              <span class="pill-value" id="hud-timer">0.0s</span>
+            </div>
+          </div>
+
+          <div class="hud-group">
+            <button class="icon-btn" id="btn-mute" type="button" title="Toggle Sound (M)">
+              Sound: On
+            </button>
+            <button class="icon-btn" id="btn-restart" type="button" title="Restart Stage (R)">
+              Restart
+            </button>
+            <button class="icon-btn" id="btn-pause" type="button" title="Pause (P / Esc)">
+              Pause
+            </button>
+          </div>
+        </div>
+
+        <div class="hud-bottom-hint" id="hud-bottom-hint">
+          WASD / Arrows Move · Space Jump / Double Jump · R Restart · P Pause · M Mute
+        </div>
+      </div>
+
+      <div class="toast" id="hud-toast"></div>
+
+      <div class="overlay" id="overlay">
+        <div class="card" id="overlay-card">
+          <div class="badge" id="overlay-badge">3D Sky Platformer</div>
+          <h1 id="overlay-title">Skyhop Starter</h1>
+          <p id="overlay-subtitle">
+            Leap across sunlit floating islands, collect amber shards, and reach the sky portal.
+          </p>
+          <div class="stats-row" id="overlay-stats" style="display: none">
+            <div class="stat-box">
+              <span class="k">Score</span>
+              <span class="v" id="stat-score">0</span>
+            </div>
+            <div class="stat-box">
+              <span class="k">Shards</span>
+              <span class="v" id="stat-shards">0/0</span>
+            </div>
+            <div class="stat-box">
+              <span class="k">Time</span>
+              <span class="v" id="stat-time">0.0s</span>
+            </div>
+          </div>
+          <div class="btn-row">
+            <button class="btn-primary" id="btn-primary" type="button">Play</button>
+            <button class="btn-secondary" id="btn-secondary" type="button" style="display: none">
+              Restart Stage
+            </button>
+          </div>
+          <div class="keys-hint" id="overlay-keys">
+            <span><kbd>WASD</kbd> / <kbd>Arrows</kbd> Move</span>
+            <span><kbd>Space</kbd> Jump &amp; Double Jump</span>
+            <span><kbd>R</kbd> Restart</span>
+            <span><kbd>M</kbd> Mute</span>
+          </div>
+        </div>
+      </div>
+
+      <div class="touch-controls" id="touch-controls" aria-label="Touch Controls">
+        <div class="dpad">
+          <div></div>
+          <button class="touch-btn" data-dir="up" type="button" aria-label="Forward">▲</button>
+          <div></div>
+          <button class="touch-btn" data-dir="left" type="button" aria-label="Left">◀</button>
+          <div></div>
+          <button class="touch-btn" data-dir="right" type="button" aria-label="Right">▶</button>
+          <div></div>
+          <button class="touch-btn" data-dir="down" type="button" aria-label="Backward">▼</button>
+          <div></div>
+        </div>
+        <button class="touch-btn jump-btn" id="touch-jump" type="button" aria-label="Jump">
+          JUMP
+        </button>
+      </div>
+    </div>
+
+    <script type="module" src="/src/main.ts"></script>
+  </body>
+</html>

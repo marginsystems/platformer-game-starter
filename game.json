@@ -1,0 +1,17 @@
+{
+  "name": "Skyhop Starter",
+  "tagline": "Leap across sunlit floating islands, collect amber shards, and reach the sky portal.",
+  "accentColor": "#f59e0b",
+  "sky": {
+    "top": "#0284c7",
+    "horizon": "#bae6fd",
+    "glow": "#fde68a",
+    "fog": "#cceeff"
+  },
+  "gravity": 28,
+  "moveSpeed": 8.6,
+  "jumpSpeed": 12.2,
+  "doubleJumpSpeed": 10.8,
+  "coyoteMs": 120,
+  "jumpBufferMs": 120
+}

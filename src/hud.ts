@@ -1,0 +1,218 @@
+import { getCurrentStage, type GameMode, type SimState } from "./sim.js";
+
+export interface HudCallbacks {
+  onPrimaryAction: () => void;
+  onSecondaryAction: () => void;
+  onToggleMute: () => void;
+  onTogglePause: () => void;
+  onRestart: () => void;
+  onTouchDir: (dir: "up" | "down" | "left" | "right", pressed: boolean) => void;
+  onTouchJump: (pressed: boolean) => void;
+}
+
+export class HudController {
+  private readonly stageEl: HTMLElement;
+  private readonly shardsEl: HTMLElement;
+  private readonly scoreEl: HTMLElement;
+  private readonly timerEl: HTMLElement;
+  private readonly muteBtn: HTMLButtonElement;
+  private readonly pauseBtn: HTMLButtonElement;
+  private readonly restartBtn: HTMLButtonElement;
+  private readonly toastEl: HTMLElement;
+  private readonly overlayEl: HTMLElement;
+  private readonly badgeEl: HTMLElement;
+  private readonly titleEl: HTMLElement;
+  private readonly subtitleEl: HTMLElement;
+  private readonly statsEl: HTMLElement;
+  private readonly statScoreEl: HTMLElement;
+  private readonly statShardsEl: HTMLElement;
+  private readonly statTimeEl: HTMLElement;
+  private readonly primaryBtn: HTMLButtonElement;
+  private readonly secondaryBtn: HTMLButtonElement;
+  private readonly keysEl: HTMLElement;
+  private readonly touchControlsEl: HTMLElement;
+
+  private lastMode: GameMode | null = null;
+  private toastTimeout: number | null = null;
+
+  constructor(private readonly callbacks: HudCallbacks) {
+    this.stageEl = this.mustGet("hud-stage");
+    this.shardsEl = this.mustGet("hud-shards");
+    this.scoreEl = this.mustGet("hud-score");
+    this.timerEl = this.mustGet("hud-timer");
+    this.muteBtn = this.mustGet("btn-mute") as HTMLButtonElement;
+    this.pauseBtn = this.mustGet("btn-pause") as HTMLButtonElement;
+    this.restartBtn = this.mustGet("btn-restart") as HTMLButtonElement;
+    this.toastEl = this.mustGet("hud-toast");
+    this.overlayEl = this.mustGet("overlay");
+    this.badgeEl = this.mustGet("overlay-badge");
+    this.titleEl = this.mustGet("overlay-title");
+    this.subtitleEl = this.mustGet("overlay-subtitle");
+    this.statsEl = this.mustGet("overlay-stats");
+    this.statScoreEl = this.mustGet("stat-score");
+    this.statShardsEl = this.mustGet("stat-shards");
+    this.statTimeEl = this.mustGet("stat-time");
+    this.primaryBtn = this.mustGet("btn-primary") as HTMLButtonElement;
+    this.secondaryBtn = this.mustGet("btn-secondary") as HTMLButtonElement;
+    this.keysEl = this.mustGet("overlay-keys");
+    this.touchControlsEl = this.mustGet("touch-controls");
+
+    this.bindEvents();
+  }
+
+  private mustGet(id: string): HTMLElement {
+    const el = document.getElementById(id);
+    if (!el) {
+      throw new Error(`Missing required HUD element #${id}`);
+    }
+    return el;
+  }
+
+  private bindEvents(): void {
+    this.primaryBtn.addEventListener("click", (e) => {
+      e.stopPropagation();
+      this.callbacks.onPrimaryAction();
+    });
+
+    this.secondaryBtn.addEventListener("click", (e) => {
+      e.stopPropagation();
+      this.callbacks.onSecondaryAction();
+    });
+
+    this.overlayEl.addEventListener("click", () => {
+      // Clicking anywhere on the start/stage-clear/victory overlay (including the center card) starts immediately
+      if (this.lastMode !== "paused") {
+        this.callbacks.onPrimaryAction();
+      }
+    });
+
+    this.muteBtn.addEventListener("click", () => this.callbacks.onToggleMute());
+    this.pauseBtn.addEventListener("click", () => this.callbacks.onTogglePause());
+    this.restartBtn.addEventListener("click", () => this.callbacks.onRestart());
+
+    const dirButtons = this.touchControlsEl.querySelectorAll<HTMLButtonElement>("[data-dir]");
+    dirButtons.forEach((btn) => {
+      const dir = btn.dataset.dir as "up" | "down" | "left" | "right";
+      const press = (e: PointerEvent) => {
+        e.preventDefault();
+        btn.classList.add("active");
+        this.callbacks.onTouchDir(dir, true);
+      };
+      const release = (e: PointerEvent) => {
+        e.preventDefault();
+        btn.classList.remove("active");
+        this.callbacks.onTouchDir(dir, false);
+      };
+      btn.addEventListener("pointerdown", press);
+      btn.addEventListener("pointerup", release);
+      btn.addEventListener("pointercancel", release);
+      btn.addEventListener("pointerleave", release);
+    });
+
+    const jumpBtn = this.mustGet("touch-jump");
+    const jumpDown = (e: PointerEvent) => {
+      e.preventDefault();
+      jumpBtn.classList.add("active");
+      this.callbacks.onTouchJump(true);
+    };
+    const jumpUp = (e: PointerEvent) => {
+      e.preventDefault();
+      jumpBtn.classList.remove("active");
+      this.callbacks.onTouchJump(false);
+    };
+    jumpBtn.addEventListener("pointerdown", jumpDown);
+    jumpBtn.addEventListener("pointerup", jumpUp);
+    jumpBtn.addEventListener("pointercancel", jumpUp);
+    jumpBtn.addEventListener("pointerleave", jumpUp);
+  }
+
+  public showToast(message: string): void {
+    this.toastEl.textContent = message;
+    this.toastEl.classList.add("visible");
+    if (this.toastTimeout !== null) {
+      window.clearTimeout(this.toastTimeout);
+    }
+    this.toastTimeout = window.setTimeout(() => {
+      this.toastEl.classList.remove("visible");
+      this.toastTimeout = null;
+    }, 1600);
+  }
+
+  public sync(state: SimState, muted: boolean): void {
+    const stage = getCurrentStage(state);
+
+    this.stageEl.textContent = `${state.stageIndex + 1}/${state.stages.length} · ${stage.name}`;
+    this.shardsEl.textContent = `${state.collectedShardIds.length}/${stage.shards.length}`;
+    this.scoreEl.textContent = `${state.score}`;
+    this.timerEl.textContent = `${state.stageTime.toFixed(1)}s`;
+    this.muteBtn.textContent = muted ? "Sound: Off" : "Sound: On";
+    this.pauseBtn.textContent = state.mode === "paused" ? "Resume" : "Pause";
+
+    this.touchControlsEl.classList.toggle("active-mode", state.mode === "playing");
+
+    if (state.mode !== this.lastMode) {
+      this.lastMode = state.mode;
+      this.updateOverlay(state);
+    } else if (state.mode === "stage_clear" || state.mode === "victory") {
+      this.statScoreEl.textContent = `${state.score}`;
+      this.statTimeEl.textContent = `${(state.mode === "victory" ? state.totalTime : state.stageTime).toFixed(1)}s`;
+    }
+  }
+
+  private updateOverlay(state: SimState): void {
+    const stage = getCurrentStage(state);
+
+    if (state.mode === "playing") {
+      this.overlayEl.classList.add("hidden");
+      return;
+    }
+
+    this.overlayEl.classList.remove("hidden");
+
+    if (state.mode === "title") {
+      this.badgeEl.textContent = "3D Sky Platformer";
+      this.titleEl.textContent = state.config.name;
+      this.subtitleEl.textContent = state.config.tagline;
+      this.statsEl.style.display = "none";
+      this.primaryBtn.textContent = "Play";
+      this.secondaryBtn.style.display = "none";
+      this.keysEl.style.display = "flex";
+    } else if (state.mode === "paused") {
+      this.badgeEl.textContent = `Stage ${state.stageIndex + 1}/${state.stages.length}`;
+      this.titleEl.textContent = "Paused";
+      this.subtitleEl.textContent = stage.name;
+      this.statsEl.style.display = "grid";
+      this.statScoreEl.textContent = `${state.score}`;
+      this.statShardsEl.textContent = `${state.collectedShardIds.length}/${stage.shards.length}`;
+      this.statTimeEl.textContent = `${state.stageTime.toFixed(1)}s`;
+      this.primaryBtn.textContent = "Resume";
+      this.secondaryBtn.textContent = "Restart Stage";
+      this.secondaryBtn.style.display = "inline-flex";
+      this.keysEl.style.display = "flex";
+    } else if (state.mode === "stage_clear") {
+      const bonus = state.lastStageBonus + state.lastTimeBonus;
+      this.badgeEl.textContent = `Stage ${state.stageIndex + 1} Cleared`;
+      this.titleEl.textContent = stage.name;
+      this.subtitleEl.textContent = `+${bonus} pts (+${state.lastStageBonus} clear, +${state.lastTimeBonus} speed bonus). Advancing automatically...`;
+      this.statsEl.style.display = "grid";
+      this.statScoreEl.textContent = `${state.score}`;
+      this.statShardsEl.textContent = `${state.collectedShardIds.length}/${stage.shards.length}`;
+      this.statTimeEl.textContent = `${state.stageTime.toFixed(1)}s`;
+      this.primaryBtn.textContent = "Next Stage";
+      this.secondaryBtn.style.display = "none";
+      this.keysEl.style.display = "none";
+    } else if (state.mode === "victory") {
+      const totalAvailable = state.stages.reduce((acc, s) => acc + s.shards.length, 0);
+      this.badgeEl.textContent = "Archipelago Conquered";
+      this.titleEl.textContent = "Sky Crown Clear!";
+      this.subtitleEl.textContent = `You leaped through all ${state.stages.length} sunlit sky stages with ${state.falls} fall${state.falls === 1 ? "" : "s"}.`;
+      this.statsEl.style.display = "grid";
+      this.statScoreEl.textContent = `${state.score}`;
+      this.statShardsEl.textContent = `${state.totalShardsCollected}/${totalAvailable}`;
+      this.statTimeEl.textContent = `${state.totalTime.toFixed(1)}s`;
+      this.primaryBtn.textContent = "Play Again";
+      this.secondaryBtn.style.display = "none";
+      this.keysEl.style.display = "none";
+    }
+  }
+}

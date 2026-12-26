@@ -1,0 +1,8 @@
+node_modules/
+dist/
+test-dist/
+measure/
+cover.png
+.scratch/
+*.tsbuildinfo
+.DS_Store
