@@ -14,5 +14,12 @@
     "outDir": "test-dist",
     "noEmit": false
   },
-  "include": ["src/config.ts", "src/levels.ts", "src/sim.ts", "test/sim.test.ts"]
+  "include": [
+    "src/config.ts",
+    "src/levels.ts",
+    "src/lifecycle.ts",
+    "src/mobile-tier.ts",
+    "src/sim.ts",
+    "test/*.test.ts"
+  ]
 }

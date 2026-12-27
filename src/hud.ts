@@ -34,6 +34,8 @@ export class HudController {
 
   private lastMode: GameMode | null = null;
   private toastTimeout: number | null = null;
+  private readonly cleanups: Array<() => void> = [];
+  private disposed = false;
 
   constructor(private readonly callbacks: HudCallbacks) {
     this.stageEl = this.mustGet("hud-stage");
@@ -68,27 +70,36 @@ export class HudController {
     return el;
   }
 
+  private listen<K extends keyof HTMLElementEventMap>(
+    el: HTMLElement,
+    type: K,
+    handler: (event: HTMLElementEventMap[K]) => void
+  ): void {
+    el.addEventListener(type, handler as EventListener);
+    this.cleanups.push(() => el.removeEventListener(type, handler as EventListener));
+  }
+
   private bindEvents(): void {
-    this.primaryBtn.addEventListener("click", (e) => {
+    this.listen(this.primaryBtn, "click", (e) => {
       e.stopPropagation();
       this.callbacks.onPrimaryAction();
     });
 
-    this.secondaryBtn.addEventListener("click", (e) => {
+    this.listen(this.secondaryBtn, "click", (e) => {
       e.stopPropagation();
       this.callbacks.onSecondaryAction();
     });
 
-    this.overlayEl.addEventListener("click", () => {
+    this.listen(this.overlayEl, "click", () => {
       // Clicking anywhere on the start/stage-clear/victory overlay (including the center card) starts immediately
       if (this.lastMode !== "paused") {
         this.callbacks.onPrimaryAction();
       }
     });
 
-    this.muteBtn.addEventListener("click", () => this.callbacks.onToggleMute());
-    this.pauseBtn.addEventListener("click", () => this.callbacks.onTogglePause());
-    this.restartBtn.addEventListener("click", () => this.callbacks.onRestart());
+    this.listen(this.muteBtn, "click", () => this.callbacks.onToggleMute());
+    this.listen(this.pauseBtn, "click", () => this.callbacks.onTogglePause());
+    this.listen(this.restartBtn, "click", () => this.callbacks.onRestart());
 
     const dirButtons = this.touchControlsEl.querySelectorAll<HTMLButtonElement>("[data-dir]");
     dirButtons.forEach((btn) => {
@@ -103,10 +114,10 @@ export class HudController {
         btn.classList.remove("active");
         this.callbacks.onTouchDir(dir, false);
       };
-      btn.addEventListener("pointerdown", press);
-      btn.addEventListener("pointerup", release);
-      btn.addEventListener("pointercancel", release);
-      btn.addEventListener("pointerleave", release);
+      this.listen(btn, "pointerdown", press);
+      this.listen(btn, "pointerup", release);
+      this.listen(btn, "pointercancel", release);
+      this.listen(btn, "pointerleave", release);
     });
 
     const jumpBtn = this.mustGet("touch-jump");
@@ -120,13 +131,27 @@ export class HudController {
       jumpBtn.classList.remove("active");
       this.callbacks.onTouchJump(false);
     };
-    jumpBtn.addEventListener("pointerdown", jumpDown);
-    jumpBtn.addEventListener("pointerup", jumpUp);
-    jumpBtn.addEventListener("pointercancel", jumpUp);
-    jumpBtn.addEventListener("pointerleave", jumpUp);
+    this.listen(jumpBtn, "pointerdown", jumpDown);
+    this.listen(jumpBtn, "pointerup", jumpUp);
+    this.listen(jumpBtn, "pointercancel", jumpUp);
+    this.listen(jumpBtn, "pointerleave", jumpUp);
+  }
+
+  public dispose(): void {
+    if (this.disposed) return;
+    this.disposed = true;
+    if (this.toastTimeout !== null) {
+      window.clearTimeout(this.toastTimeout);
+      this.toastTimeout = null;
+    }
+    for (const cleanup of this.cleanups) {
+      cleanup();
+    }
+    this.cleanups.length = 0;
   }
 
   public showToast(message: string): void {
+    if (this.disposed) return;
     this.toastEl.textContent = message;
     this.toastEl.classList.add("visible");
     if (this.toastTimeout !== null) {

@@ -2,6 +2,7 @@ import rawGameConfig from "../game.json";
 import { AudioEngine } from "./audio.js";
 import { parseConfig } from "./config.js";
 import { HudController } from "./hud.js";
+import { FrameLifecycleController } from "./lifecycle.js";
 import { SkyhopScene } from "./scene.js";
 import {
   advanceToNextStage,
@@ -113,16 +114,27 @@ function main(): void {
     }
   });
 
+  const clearInputs = () => {
+    heldCodes.clear();
+    touchDirs.up = false;
+    touchDirs.down = false;
+    touchDirs.left = false;
+    touchDirs.right = false;
+    touchJumpHeld = false;
+    jumpQueued = false;
+  };
+
   // Clicking the canvas center directly starts gameplay from title screen
-  canvas.addEventListener("pointerdown", () => {
+  const onCanvasPointerDown = () => {
     audio.unlock();
     if (state.mode === "title") {
       startGame(state);
       hud.sync(state, audio.isMuted());
     }
-  });
+  };
+  canvas.addEventListener("pointerdown", onCanvasPointerDown);
 
-  window.addEventListener("keydown", (e) => {
+  const onKeyDown = (e: KeyboardEvent) => {
     if (PREVENT_DEFAULT_CODES.has(e.code)) {
       e.preventDefault();
     }
@@ -157,24 +169,23 @@ function main(): void {
     }
 
     heldCodes.add(e.code);
-  });
+  };
+  window.addEventListener("keydown", onKeyDown);
 
-  window.addEventListener("keyup", (e) => {
+  const onKeyUp = (e: KeyboardEvent) => {
     heldCodes.delete(e.code);
-  });
+  };
+  window.addEventListener("keyup", onKeyUp);
 
-  window.addEventListener("blur", () => {
-    heldCodes.clear();
-    touchDirs.up = false;
-    touchDirs.down = false;
-    touchDirs.left = false;
-    touchDirs.right = false;
-    touchJumpHeld = false;
-  });
+  const onBlur = () => {
+    clearInputs();
+  };
+  window.addEventListener("blur", onBlur);
 
-  window.addEventListener("resize", () => {
+  const onResize = () => {
     scene.resize(window.innerWidth, window.innerHeight);
-  });
+  };
+  window.addEventListener("resize", onResize);
 
   const rendererName = scene.getRendererInfo();
 
@@ -214,54 +225,70 @@ function main(): void {
 
   hud.sync(state, audio.isMuted());
 
-  let lastTime = performance.now();
-
-  const frame = (now: number) => {
-    const rawDt = Math.min(0.05, Math.max(0.001, (now - lastTime) / 1000));
-    lastTime = now;
-    smoothedFps = smoothedFps * 0.9 + (1 / rawDt) * 0.1;
-
-    const moveX =
-      (heldCodes.has("KeyD") || heldCodes.has("ArrowRight") || touchDirs.right ? 1 : 0) -
-      (heldCodes.has("KeyA") || heldCodes.has("ArrowLeft") || touchDirs.left ? 1 : 0);
-    const moveZ =
-      (heldCodes.has("KeyS") || heldCodes.has("ArrowDown") || touchDirs.down ? 1 : 0) -
-      (heldCodes.has("KeyW") || heldCodes.has("ArrowUp") || touchDirs.up ? 1 : 0);
-
-    const input: InputState = {
-      moveX,
-      moveZ,
-      jumpHeld: heldCodes.has("Space") || touchJumpHeld,
-      jumpPressed: jumpQueued
-    };
-    jumpQueued = false;
-
-    const events = stepSim(state, input, rawDt);
-    if (events.length > 0) {
-      scene.triggerEvents(events);
-      let runCompleted = false;
-      for (const ev of events) {
-        audio.play(ev.type);
-        if (ev.type === "shard") {
-          hud.showToast(`+${ev.points ?? 100} Amber Shard!`);
-        } else if (ev.type === "checkpoint") {
-          hud.showToast("Checkpoint Activated (+50)");
-        } else if (ev.type === "jump_pad") {
-          hud.showToast("Sky Boost!");
-        } else if (ev.type === "victory") {
-          runCompleted = true;
-        }
-      }
-      reportScore(runCompleted);
-    }
-
-    scene.render(state, rawDt);
-    hud.sync(state, audio.isMuted());
-
-    window.requestAnimationFrame(frame);
+  let appDisposed = false;
+  const disposeApp = () => {
+    if (appDisposed) return;
+    appDisposed = true;
+    clearInputs();
+    canvas.removeEventListener("pointerdown", onCanvasPointerDown);
+    window.removeEventListener("keydown", onKeyDown);
+    window.removeEventListener("keyup", onKeyUp);
+    window.removeEventListener("blur", onBlur);
+    window.removeEventListener("resize", onResize);
+    hud.dispose();
+    audio.dispose();
+    scene.dispose();
   };
 
-  window.requestAnimationFrame(frame);
+  const lifecycle = new FrameLifecycleController({
+    window,
+    document,
+    canvas,
+    onPause: clearInputs,
+    onFrame: (rawDt) => {
+      smoothedFps = smoothedFps * 0.9 + (1 / rawDt) * 0.1;
+
+      const moveX =
+        (heldCodes.has("KeyD") || heldCodes.has("ArrowRight") || touchDirs.right ? 1 : 0) -
+        (heldCodes.has("KeyA") || heldCodes.has("ArrowLeft") || touchDirs.left ? 1 : 0);
+      const moveZ =
+        (heldCodes.has("KeyS") || heldCodes.has("ArrowDown") || touchDirs.down ? 1 : 0) -
+        (heldCodes.has("KeyW") || heldCodes.has("ArrowUp") || touchDirs.up ? 1 : 0);
+
+      const input: InputState = {
+        moveX,
+        moveZ,
+        jumpHeld: heldCodes.has("Space") || touchJumpHeld,
+        jumpPressed: jumpQueued
+      };
+      jumpQueued = false;
+
+      const events = stepSim(state, input, rawDt);
+      if (events.length > 0) {
+        scene.triggerEvents(events);
+        let runCompleted = false;
+        for (const ev of events) {
+          audio.play(ev.type);
+          if (ev.type === "shard") {
+            hud.showToast(`+${ev.points ?? 100} Amber Shard!`);
+          } else if (ev.type === "checkpoint") {
+            hud.showToast("Checkpoint Activated (+50)");
+          } else if (ev.type === "jump_pad") {
+            hud.showToast("Sky Boost!");
+          } else if (ev.type === "victory") {
+            runCompleted = true;
+          }
+        }
+        reportScore(runCompleted);
+      }
+
+      scene.render(state, rawDt);
+      hud.sync(state, audio.isMuted());
+    },
+    onDispose: disposeApp
+  });
+
+  lifecycle.start();
 }
 
 main();

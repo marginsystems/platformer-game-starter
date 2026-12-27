@@ -12,6 +12,7 @@ export class AudioEngine {
   private muted = false;
   private volume = 0.8;
   private shardCombo = 0;
+  private disposed = false;
 
   constructor() {
     this.loadInitialPrefs();
@@ -78,7 +79,7 @@ export class AudioEngine {
   }
 
   public unlock(): void {
-    if (this.muted) return;
+    if (this.disposed || this.muted) return;
     if (!this.ctx) {
       const AudioCtor =
         window.AudioContext ||
@@ -91,8 +92,24 @@ export class AudioEngine {
     }
   }
 
+  public dispose(): void {
+    if (this.disposed) return;
+    this.disposed = true;
+    const ctx = this.ctx;
+    this.ctx = null;
+    if (ctx) {
+      try {
+        if (ctx.state !== "closed") {
+          void ctx.close().catch(() => {});
+        }
+      } catch {
+        // Ignore close errors during teardown
+      }
+    }
+  }
+
   public play(event: SimEventType): void {
-    if (this.muted || this.volume <= 0) return;
+    if (this.disposed || this.muted || this.volume <= 0) return;
     this.unlock();
     const ctx = this.ctx;
     if (!ctx || ctx.state !== "running") return;

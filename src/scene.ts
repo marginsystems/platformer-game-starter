@@ -1,6 +1,12 @@
 import * as THREE from "three";
 import type { GameConfig } from "./config.js";
 import type { PlatformDef, StageDef } from "./levels.js";
+import { disposeThreeResources } from "./lifecycle.js";
+import {
+  detectMobileTier,
+  resolvePixelRatio,
+  type RenderTierSettings
+} from "./mobile-tier.js";
 import { getCurrentStage, type SimEvent, type SimState } from "./sim.js";
 
 interface Particle {
@@ -176,6 +182,7 @@ function makeShadowBlobTexture(): THREE.CanvasTexture {
 }
 
 export class SkyhopScene {
+  private readonly renderTier: RenderTierSettings;
   private readonly renderer: THREE.WebGLRenderer;
   private readonly scene: THREE.Scene;
   private readonly camera: THREE.PerspectiveCamera;
@@ -185,6 +192,7 @@ export class SkyhopScene {
   private readonly grassTex: THREE.CanvasTexture;
   private readonly stoneTex: THREE.CanvasTexture;
   private readonly movingTex: THREE.CanvasTexture;
+  private readonly shadowBlobTex: THREE.CanvasTexture;
 
   private readonly grassMat: THREE.MeshStandardMaterial;
   private readonly grassSideMat: THREE.MeshStandardMaterial;
@@ -221,18 +229,26 @@ export class SkyhopScene {
   private camPos = new THREE.Vector3(0, 8, 14);
   private camTarget = new THREE.Vector3(0, 1.5, -4);
   private doubleJumpSpin = 0;
+  private disposed = false;
 
-  constructor(canvas: HTMLCanvasElement, config: GameConfig) {
+  constructor(
+    canvas: HTMLCanvasElement,
+    config: GameConfig,
+    renderTier: RenderTierSettings = detectMobileTier()
+  ) {
+    this.renderTier = renderTier;
     this.renderer = new THREE.WebGLRenderer({
       canvas,
-      antialias: true,
+      antialias: this.renderTier.antialias,
       powerPreference: "high-performance",
       preserveDrawingBuffer: false
     });
-    this.renderer.setPixelRatio(Math.min(window.devicePixelRatio || 1, 2));
+    this.renderer.setPixelRatio(
+      resolvePixelRatio(window.devicePixelRatio, this.renderTier.maxPixelRatio)
+    );
     this.renderer.setSize(window.innerWidth, window.innerHeight, false);
     this.renderer.shadowMap.enabled = true;
-    this.renderer.shadowMap.type = THREE.PCFSoftShadowMap;
+    this.renderer.shadowMap.type = this.renderTier.shadowMapType;
     this.renderer.toneMapping = THREE.ACESFilmicToneMapping;
     this.renderer.toneMappingExposure = 1.08;
     this.renderer.outputColorSpace = THREE.SRGBColorSpace;
@@ -258,7 +274,10 @@ export class SkyhopScene {
     this.sunLight = new THREE.DirectionalLight(0xfff4d6, 1.85);
     this.sunLight.position.set(18, 32, 16);
     this.sunLight.castShadow = true;
-    this.sunLight.shadow.mapSize.set(2048, 2048);
+    this.sunLight.shadow.mapSize.set(
+      this.renderTier.shadowMapSize,
+      this.renderTier.shadowMapSize
+    );
     this.sunLight.shadow.camera.near = 2;
     this.sunLight.shadow.camera.far = 96;
     const frustum = 26;
@@ -321,9 +340,10 @@ export class SkyhopScene {
     this.scarfTail = this.buildPlayerCharacter();
     this.scene.add(this.playerRoot);
 
+    this.shadowBlobTex = makeShadowBlobTexture();
     const blobGeo = new THREE.PlaneGeometry(1.35, 1.35);
     const blobMat = new THREE.MeshBasicMaterial({
-      map: makeShadowBlobTexture(),
+      map: this.shadowBlobTex,
       transparent: true,
       depthWrite: false,
       opacity: 0.85
@@ -335,7 +355,12 @@ export class SkyhopScene {
     this.initParticlePool();
   }
 
+  public getRenderTier(): RenderTierSettings {
+    return this.renderTier;
+  }
+
   public getRendererInfo(): string {
+    if (this.disposed) return "WebGL";
     const gl = this.renderer.getContext();
     const ext = gl.getExtension("WEBGL_debug_renderer_info");
     if (ext) {
@@ -348,11 +373,48 @@ export class SkyhopScene {
   }
 
   public resize(width: number, height: number): void {
+    if (this.disposed) return;
     const w = Math.max(1, width);
     const h = Math.max(1, height);
     this.camera.aspect = w / h;
     this.camera.updateProjectionMatrix();
+    this.renderer.setPixelRatio(
+      resolvePixelRatio(window.devicePixelRatio, this.renderTier.maxPixelRatio)
+    );
     this.renderer.setSize(w, h, false);
+  }
+
+  public dispose(): void {
+    if (this.disposed) return;
+    this.disposed = true;
+
+    disposeThreeResources(this.scene, this.renderer, {
+      extraMaterials: [
+        this.grassMat,
+        this.grassSideMat,
+        this.stoneTopMat,
+        this.stoneBodyMat,
+        this.underRockMat,
+        this.movingDeckMat
+      ],
+      extraTextures: [
+        this.grassTex,
+        this.stoneTex,
+        this.movingTex,
+        this.shadowBlobTex
+      ]
+    });
+
+    this.platformGroups = [];
+    this.shards = [];
+    this.jumpPads = [];
+    this.checkpoints = [];
+    this.clouds.length = 0;
+    this.particles.length = 0;
+    this.portalGroup = null;
+    this.portalVortex = null;
+    this.portalRing = null;
+    this.builtStageId = "";
   }
 
   private createSkyDome(config: GameConfig): THREE.Mesh {
@@ -628,6 +690,7 @@ export class SkyhopScene {
   }
 
   public triggerEvents(events: readonly SimEvent[]): void {
+    if (this.disposed) return;
     for (const ev of events) {
       switch (ev.type) {
         case "land":
@@ -670,14 +733,22 @@ export class SkyhopScene {
       this.underRockMat,
       this.movingDeckMat
     ]);
+    const geometries = new Set<THREE.BufferGeometry>();
+    const materials = new Set<THREE.Material>();
     this.stageGroup.traverse((obj) => {
       if (!(obj instanceof THREE.Mesh)) return;
-      obj.geometry.dispose();
+      geometries.add(obj.geometry);
       const mats = Array.isArray(obj.material) ? obj.material : [obj.material];
       for (const mat of mats) {
-        if (!shared.has(mat)) mat.dispose();
+        if (!shared.has(mat)) materials.add(mat);
       }
     });
+    for (const geo of geometries) {
+      geo.dispose();
+    }
+    for (const mat of materials) {
+      mat.dispose();
+    }
     while (this.stageGroup.children.length > 0) {
       const child = this.stageGroup.children[0];
       this.stageGroup.remove(child);
@@ -896,11 +967,6 @@ export class SkyhopScene {
       emissiveIntensity: 1.15,
       roughness: 0.2
     });
-    const pulseMat = new THREE.MeshBasicMaterial({
-      color: 0x67e8f9,
-      transparent: true,
-      opacity: 0.75
-    });
 
     stage.jumpPads.forEach((jp, idx) => {
       const group = new THREE.Group();
@@ -916,7 +982,12 @@ export class SkyhopScene {
       const core = new THREE.Mesh(new THREE.CylinderGeometry(jp.radius * 0.45, jp.radius * 0.45, 0.16, 16), ringMat);
       core.position.y = 0.04;
 
-      const pulseRing = new THREE.Mesh(new THREE.TorusGeometry(jp.radius * 0.72, 0.05, 8, 24), pulseMat.clone());
+      const pulseMat = new THREE.MeshBasicMaterial({
+        color: 0x67e8f9,
+        transparent: true,
+        opacity: 0.75
+      });
+      const pulseRing = new THREE.Mesh(new THREE.TorusGeometry(jp.radius * 0.72, 0.05, 8, 24), pulseMat);
       pulseRing.rotation.x = Math.PI / 2;
       pulseRing.position.y = 0.35;
 
@@ -1021,6 +1092,7 @@ export class SkyhopScene {
   }
 
   public render(state: SimState, dt: number): void {
+    if (this.disposed) return;
     const stage = getCurrentStage(state);
     if (stage.id !== this.builtStageId) {
       this.buildStage(stage);
