@@ -33,6 +33,16 @@ export class HudController {
   private readonly touchControlsEl: HTMLElement;
 
   private lastMode: GameMode | null = null;
+  private lastStageText: string | null = null;
+  private lastShardsText: string | null = null;
+  private lastScoreText: string | null = null;
+  private lastTimerText: string | null = null;
+  private lastMuteText: string | null = null;
+  private lastPauseText: string | null = null;
+  private lastTouchActive: boolean | null = null;
+  private lastStatScoreText: string | null = null;
+  private lastStatShardsText: string | null = null;
+  private lastStatTimeText: string | null = null;
   private toastTimeout: number | null = null;
   private readonly cleanups: Array<() => void> = [];
   private disposed = false;
@@ -164,23 +174,87 @@ export class HudController {
   }
 
   public sync(state: SimState, muted: boolean): void {
+    if (this.disposed) return;
     const stage = getCurrentStage(state);
 
-    this.stageEl.textContent = `${state.stageIndex + 1}/${state.stages.length} · ${stage.name}`;
-    this.shardsEl.textContent = `${state.collectedShardIds.length}/${stage.shards.length}`;
-    this.scoreEl.textContent = `${state.score}`;
-    this.timerEl.textContent = `${state.stageTime.toFixed(1)}s`;
-    this.muteBtn.textContent = muted ? "Sound: Off" : "Sound: On";
-    this.pauseBtn.textContent = state.mode === "paused" ? "Resume" : "Pause";
+    const stageText = `${state.stageIndex + 1}/${state.stages.length} · ${stage.name}`;
+    if (stageText !== this.lastStageText) {
+      this.lastStageText = stageText;
+      this.stageEl.textContent = stageText;
+    }
 
-    this.touchControlsEl.classList.toggle("active-mode", state.mode === "playing");
+    const shardsText = `${state.collectedShardIds.length}/${stage.shards.length}`;
+    if (shardsText !== this.lastShardsText) {
+      this.lastShardsText = shardsText;
+      this.shardsEl.textContent = shardsText;
+    }
+
+    const scoreText = `${state.score}`;
+    if (scoreText !== this.lastScoreText) {
+      this.lastScoreText = scoreText;
+      this.scoreEl.textContent = scoreText;
+    }
+
+    const timerText = `${state.stageTime.toFixed(1)}s`;
+    if (timerText !== this.lastTimerText) {
+      this.lastTimerText = timerText;
+      this.timerEl.textContent = timerText;
+    }
+
+    const muteText = muted ? "Sound: Off" : "Sound: On";
+    if (muteText !== this.lastMuteText) {
+      this.lastMuteText = muteText;
+      this.muteBtn.textContent = muteText;
+    }
+
+    const pauseText = state.mode === "paused" ? "Resume" : "Pause";
+    if (pauseText !== this.lastPauseText) {
+      this.lastPauseText = pauseText;
+      this.pauseBtn.textContent = pauseText;
+    }
+
+    const touchActive = state.mode === "playing";
+    if (touchActive !== this.lastTouchActive) {
+      this.lastTouchActive = touchActive;
+      this.touchControlsEl.classList.toggle("active-mode", touchActive);
+    }
 
     if (state.mode !== this.lastMode) {
       this.lastMode = state.mode;
       this.updateOverlay(state);
     } else if (state.mode === "stage_clear" || state.mode === "victory") {
-      this.statScoreEl.textContent = `${state.score}`;
-      this.statTimeEl.textContent = `${(state.mode === "victory" ? state.totalTime : state.stageTime).toFixed(1)}s`;
+      this.syncOverlayStats(state);
+    }
+  }
+
+  private syncOverlayStats(state: SimState): void {
+    const stage = getCurrentStage(state);
+
+    const statScoreText = `${state.score}`;
+    if (statScoreText !== this.lastStatScoreText) {
+      this.lastStatScoreText = statScoreText;
+      this.statScoreEl.textContent = statScoreText;
+    }
+
+    let statShardsText: string;
+    if (state.mode === "victory") {
+      let totalAvailable = 0;
+      for (const s of state.stages) {
+        totalAvailable += s.shards.length;
+      }
+      statShardsText = `${state.totalShardsCollected}/${totalAvailable}`;
+    } else {
+      statShardsText = `${state.collectedShardIds.length}/${stage.shards.length}`;
+    }
+    if (statShardsText !== this.lastStatShardsText) {
+      this.lastStatShardsText = statShardsText;
+      this.statShardsEl.textContent = statShardsText;
+    }
+
+    const statTimeText = `${(state.mode === "victory" ? state.totalTime : state.stageTime).toFixed(1)}s`;
+    if (statTimeText !== this.lastStatTimeText) {
+      this.lastStatTimeText = statTimeText;
+      this.statTimeEl.textContent = statTimeText;
     }
   }
 
@@ -207,9 +281,7 @@ export class HudController {
       this.titleEl.textContent = "Paused";
       this.subtitleEl.textContent = stage.name;
       this.statsEl.style.display = "grid";
-      this.statScoreEl.textContent = `${state.score}`;
-      this.statShardsEl.textContent = `${state.collectedShardIds.length}/${stage.shards.length}`;
-      this.statTimeEl.textContent = `${state.stageTime.toFixed(1)}s`;
+      this.syncOverlayStats(state);
       this.primaryBtn.textContent = "Resume";
       this.secondaryBtn.textContent = "Restart Stage";
       this.secondaryBtn.style.display = "inline-flex";
@@ -220,21 +292,16 @@ export class HudController {
       this.titleEl.textContent = stage.name;
       this.subtitleEl.textContent = `+${bonus} pts (+${state.lastStageBonus} clear, +${state.lastTimeBonus} speed bonus). Advancing automatically...`;
       this.statsEl.style.display = "grid";
-      this.statScoreEl.textContent = `${state.score}`;
-      this.statShardsEl.textContent = `${state.collectedShardIds.length}/${stage.shards.length}`;
-      this.statTimeEl.textContent = `${state.stageTime.toFixed(1)}s`;
+      this.syncOverlayStats(state);
       this.primaryBtn.textContent = "Next Stage";
       this.secondaryBtn.style.display = "none";
       this.keysEl.style.display = "none";
     } else if (state.mode === "victory") {
-      const totalAvailable = state.stages.reduce((acc, s) => acc + s.shards.length, 0);
       this.badgeEl.textContent = "Archipelago Conquered";
       this.titleEl.textContent = "Sky Crown Clear!";
       this.subtitleEl.textContent = `You leaped through all ${state.stages.length} sunlit sky stages with ${state.falls} fall${state.falls === 1 ? "" : "s"}.`;
       this.statsEl.style.display = "grid";
-      this.statScoreEl.textContent = `${state.score}`;
-      this.statShardsEl.textContent = `${state.totalShardsCollected}/${totalAvailable}`;
-      this.statTimeEl.textContent = `${state.totalTime.toFixed(1)}s`;
+      this.syncOverlayStats(state);
       this.primaryBtn.textContent = "Play Again";
       this.secondaryBtn.style.display = "none";
       this.keysEl.style.display = "none";

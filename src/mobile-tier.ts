@@ -81,6 +81,9 @@ export function detectMobileTier(env?: MobileTierEnv): RenderTierSettings {
   return resolveRenderSettings(mobile);
 }
 
+export const BASE_CAMERA_FOV = 54;
+export const MAX_PORTRAIT_CAMERA_FOV = 76;
+
 export function resolvePixelRatio(
   devicePixelRatio: number | undefined,
   maxPixelRatio: number
@@ -92,4 +95,27 @@ export function resolvePixelRatio(
       ? devicePixelRatio
       : 1;
   return Math.min(safeDpr, maxPixelRatio);
+}
+
+export function resolveCameraFov(
+  baseFov: number,
+  aspect: number,
+  maxFov: number = MAX_PORTRAIT_CAMERA_FOV
+): number {
+  if (
+    !Number.isFinite(baseFov) ||
+    baseFov <= 0 ||
+    baseFov >= 180 ||
+    !Number.isFinite(aspect) ||
+    aspect <= 0 ||
+    aspect >= 1
+  ) {
+    return baseFov;
+  }
+
+  const safeMaxFov = Number.isFinite(maxFov) ? maxFov : MAX_PORTRAIT_CAMERA_FOV;
+  const upperBound = Math.max(baseFov, Math.min(179, safeMaxFov));
+  const halfBaseRad = (baseFov * Math.PI) / 360;
+  const widenedDeg = (2 * Math.atan(Math.tan(halfBaseRad) / aspect) * 180) / Math.PI;
+  return Math.min(upperBound, Math.max(baseFov, widenedDeg));
 }

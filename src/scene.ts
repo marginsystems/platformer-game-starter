@@ -3,11 +3,50 @@ import type { GameConfig } from "./config.js";
 import type { PlatformDef, StageDef } from "./levels.js";
 import { disposeThreeResources } from "./lifecycle.js";
 import {
+  BASE_CAMERA_FOV,
+  MAX_PORTRAIT_CAMERA_FOV,
   detectMobileTier,
+  resolveCameraFov,
   resolvePixelRatio,
   type RenderTierSettings
 } from "./mobile-tier.js";
 import { getCurrentStage, type SimEvent, type SimState } from "./sim.js";
+
+export { BASE_CAMERA_FOV, MAX_PORTRAIT_CAMERA_FOV, resolveCameraFov };
+
+export function freezeStaticObject(obj: THREE.Object3D): void {
+  obj.updateMatrix();
+  obj.matrixAutoUpdate = false;
+}
+
+export function freezeStaticSubtree(root: THREE.Object3D): void {
+  root.traverse((obj) => {
+    obj.updateMatrix();
+    obj.matrixAutoUpdate = false;
+  });
+}
+
+/**
+ * Freezes local matrices for static platforms (def.motion === undefined) and
+ * keeps matrixAutoUpdate enabled for moving platforms.
+ * Returns true when the platform is static and frozen, false when dynamic.
+ */
+export function configurePlatformMatrixPolicy(
+  group: THREE.Group,
+  def: Pick<PlatformDef, "motion">
+): boolean {
+  if (def.motion !== undefined) {
+    group.matrixAutoUpdate = true;
+    return false;
+  }
+  freezeStaticSubtree(group);
+  return true;
+}
+
+interface MovingPlatformEntry {
+  index: number;
+  group: THREE.Group;
+}
 
 interface Particle {
   mesh: THREE.Mesh;
@@ -205,7 +244,7 @@ export class SkyhopScene {
   private readonly cloudsGroup = new THREE.Group();
   private readonly clouds: CloudCluster[] = [];
 
-  private platformGroups: THREE.Group[] = [];
+  private movingPlatforms: MovingPlatformEntry[] = [];
   private shards: ShardVisual[] = [];
   private jumpPads: JumpPadVisual[] = [];
   private checkpoints: CheckpointVisual[] = [];
@@ -256,9 +295,11 @@ export class SkyhopScene {
     this.scene = new THREE.Scene();
     this.scene.fog = new THREE.FogExp2(new THREE.Color(config.sky.fog), 0.0085);
 
+    const initialAspect =
+      Math.max(1, window.innerWidth) / Math.max(1, window.innerHeight);
     this.camera = new THREE.PerspectiveCamera(
-      54,
-      Math.max(1, window.innerWidth) / Math.max(1, window.innerHeight),
+      resolveCameraFov(BASE_CAMERA_FOV, initialAspect),
+      initialAspect,
       0.1,
       360
     );
@@ -376,7 +417,9 @@ export class SkyhopScene {
     if (this.disposed) return;
     const w = Math.max(1, width);
     const h = Math.max(1, height);
-    this.camera.aspect = w / h;
+    const aspect = w / h;
+    this.camera.aspect = aspect;
+    this.camera.fov = resolveCameraFov(BASE_CAMERA_FOV, aspect);
     this.camera.updateProjectionMatrix();
     this.renderer.setPixelRatio(
       resolvePixelRatio(window.devicePixelRatio, this.renderTier.maxPixelRatio)
@@ -405,7 +448,7 @@ export class SkyhopScene {
       ]
     });
 
-    this.platformGroups = [];
+    this.movingPlatforms = [];
     this.shards = [];
     this.jumpPads = [];
     this.checkpoints = [];
@@ -753,7 +796,7 @@ export class SkyhopScene {
       const child = this.stageGroup.children[0];
       this.stageGroup.remove(child);
     }
-    this.platformGroups = [];
+    this.movingPlatforms = [];
     this.shards = [];
     this.jumpPads = [];
     this.checkpoints = [];
@@ -919,12 +962,18 @@ export class SkyhopScene {
     this.clearStageGroup();
     this.builtStageId = stage.id;
 
-    // Platforms
-    for (const def of stage.platforms) {
+    // Platforms (only freeze static platforms where def.motion is undefined)
+    for (let i = 0; i < stage.platforms.length; i++) {
+      const def = stage.platforms[i];
       const group = this.buildPlatformMesh(def);
       group.position.set(def.pos[0], def.pos[1], def.pos[2]);
+      const isStatic = configurePlatformMatrixPolicy(group, def);
       this.stageGroup.add(group);
-      this.platformGroups.push(group);
+      if (isStatic) {
+        group.updateMatrixWorld(true);
+      } else {
+        this.movingPlatforms.push({ index: i, group });
+      }
     }
 
     // Collectible amber shards
@@ -991,8 +1040,14 @@ export class SkyhopScene {
       pulseRing.rotation.x = Math.PI / 2;
       pulseRing.position.y = 0.35;
 
+      freezeStaticObject(base);
+      freezeStaticObject(ring);
+      freezeStaticObject(core);
+
       group.add(base, ring, core, pulseRing);
+      freezeStaticObject(group);
       this.stageGroup.add(group);
+      group.updateMatrixWorld(true);
       this.jumpPads.push({ group, pulseRing, phase: idx * 1.4 });
     });
 
@@ -1031,8 +1086,14 @@ export class SkyhopScene {
       const beacon = new THREE.Mesh(new THREE.CylinderGeometry(0.18, 0.36, 5.2, 12, 1, true), beaconMat);
       beacon.position.y = 2.9;
 
+      freezeStaticObject(plinth);
+      freezeStaticObject(obelisk);
+      freezeStaticObject(beacon);
+
       group.add(plinth, obelisk, crystal, beacon);
+      freezeStaticObject(group);
       this.stageGroup.add(group);
+      group.updateMatrixWorld(true);
       this.checkpoints.push({
         id: cp.id,
         crystal,
@@ -1084,8 +1145,15 @@ export class SkyhopScene {
     const vortex = new THREE.Mesh(new THREE.CircleGeometry(1.34, 28), vortexMat);
     vortex.position.y = 1.75;
 
+    freezeStaticObject(step);
+    freezeStaticObject(archOuter);
+    freezeStaticObject(leftPost);
+    freezeStaticObject(rightPost);
+
     portal.add(step, archOuter, leftPost, rightPost, portalRing, vortex);
+    freezeStaticObject(portal);
     this.stageGroup.add(portal);
+    portal.updateMatrixWorld(true);
     this.portalGroup = portal;
     this.portalRing = portalRing;
     this.portalVortex = vortex;
@@ -1104,10 +1172,10 @@ export class SkyhopScene {
     const t = state.elapsed;
 
     // Update dynamic platforms
-    for (let i = 0; i < this.platformGroups.length; i++) {
-      const pose = state.platformPoses[i];
+    for (const entry of this.movingPlatforms) {
+      const pose = state.platformPoses[entry.index];
       if (pose) {
-        this.platformGroups[i].position.set(pose.x, pose.topY, pose.z);
+        entry.group.position.set(pose.x, pose.topY, pose.z);
       }
     }
 
