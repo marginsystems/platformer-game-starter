@@ -404,6 +404,13 @@
         background: #fde68a;
       }
 
+      /* A finger has no keys */
+      @media (hover: none) and (pointer: coarse) {
+        .keys-hint {
+          display: none !important; /* hud.ts shows the row by hand */
+        }
+      }
+
       @media (pointer: coarse), (max-width: 820px) {
         .touch-controls.active-mode {
           display: flex;
