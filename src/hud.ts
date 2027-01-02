@@ -33,17 +33,26 @@ export class HudController {
   private readonly touchControlsEl: HTMLElement;
 
   private lastMode: GameMode | null = null;
-  private lastStageText: string | null = null;
-  private lastShardsText: string | null = null;
-  private lastScoreText: string | null = null;
+  private lastStageIndex = -1;
+  private lastStageCount = -1;
+  private lastStageName = "";
+  private lastShardsCollected = -1;
+  private lastShardsTotal = -1;
+  private lastScore = Number.NaN;
+  private lastTimerRaw = Number.NaN;
+  private lastTimerTenths = Number.NaN;
   private lastTimerText: string | null = null;
-  private lastMuteText: string | null = null;
-  private lastPauseText: string | null = null;
+  private lastMuted: boolean | null = null;
+  private lastPaused: boolean | null = null;
   private lastTouchActive: boolean | null = null;
-  private lastStatScoreText: string | null = null;
-  private lastStatShardsText: string | null = null;
+  private lastStatScore = Number.NaN;
+  private lastStatShardsCollected = -1;
+  private lastStatShardsTotal = -1;
+  private lastStatTimeRaw = Number.NaN;
+  private lastStatTimeTenths = Number.NaN;
   private lastStatTimeText: string | null = null;
   private toastTimeout: number | null = null;
+  private readonly touchButtons: HTMLElement[] = [];
   private readonly cleanups: Array<() => void> = [];
   private disposed = false;
 
@@ -113,6 +122,7 @@ export class HudController {
 
     const dirButtons = this.touchControlsEl.querySelectorAll<HTMLButtonElement>("[data-dir]");
     dirButtons.forEach((btn) => {
+      this.touchButtons.push(btn);
       const dir = btn.dataset.dir as "up" | "down" | "left" | "right";
       const press = (e: PointerEvent) => {
         e.preventDefault();
@@ -131,6 +141,7 @@ export class HudController {
     });
 
     const jumpBtn = this.mustGet("touch-jump");
+    this.touchButtons.push(jumpBtn);
     const jumpDown = (e: PointerEvent) => {
       e.preventDefault();
       jumpBtn.classList.add("active");
@@ -145,6 +156,14 @@ export class HudController {
     this.listen(jumpBtn, "pointerup", jumpUp);
     this.listen(jumpBtn, "pointercancel", jumpUp);
     this.listen(jumpBtn, "pointerleave", jumpUp);
+  }
+
+  public clearTouchActive(): void {
+    for (const btn of this.touchButtons) {
+      if (btn.classList.contains("active")) {
+        btn.classList.remove("active");
+      }
+    }
   }
 
   public dispose(): void {
@@ -177,40 +196,62 @@ export class HudController {
     if (this.disposed) return;
     const stage = getCurrentStage(state);
 
-    const stageText = `${state.stageIndex + 1}/${state.stages.length} · ${stage.name}`;
-    if (stageText !== this.lastStageText) {
-      this.lastStageText = stageText;
-      this.stageEl.textContent = stageText;
+    const stageCount = state.stages.length;
+    if (
+      state.stageIndex !== this.lastStageIndex ||
+      stageCount !== this.lastStageCount ||
+      stage.name !== this.lastStageName
+    ) {
+      this.lastStageIndex = state.stageIndex;
+      this.lastStageCount = stageCount;
+      this.lastStageName = stage.name;
+      this.stageEl.textContent = `${state.stageIndex + 1}/${stageCount} · ${stage.name}`;
     }
 
-    const shardsText = `${state.collectedShardIds.length}/${stage.shards.length}`;
-    if (shardsText !== this.lastShardsText) {
-      this.lastShardsText = shardsText;
-      this.shardsEl.textContent = shardsText;
+    const shardsCollected = state.collectedShardIds.length;
+    const shardsTotal = stage.shards.length;
+    if (
+      shardsCollected !== this.lastShardsCollected ||
+      shardsTotal !== this.lastShardsTotal
+    ) {
+      this.lastShardsCollected = shardsCollected;
+      this.lastShardsTotal = shardsTotal;
+      this.shardsEl.textContent = `${shardsCollected}/${shardsTotal}`;
     }
 
-    const scoreText = `${state.score}`;
-    if (scoreText !== this.lastScoreText) {
-      this.lastScoreText = scoreText;
-      this.scoreEl.textContent = scoreText;
+    if (state.score !== this.lastScore) {
+      this.lastScore = state.score;
+      this.scoreEl.textContent = `${state.score}`;
     }
 
-    const timerText = `${state.stageTime.toFixed(1)}s`;
-    if (timerText !== this.lastTimerText) {
-      this.lastTimerText = timerText;
-      this.timerEl.textContent = timerText;
+    const stageTime = state.stageTime;
+    if (
+      stageTime !== this.lastTimerRaw &&
+      !(
+        this.lastTimerText !== null &&
+        stageTime >= 0 &&
+        Math.abs(stageTime - this.lastTimerTenths / 10) <= 0.049
+      )
+    ) {
+      this.lastTimerRaw = stageTime;
+      const fixed = stageTime.toFixed(1);
+      const timerText = `${fixed}s`;
+      if (timerText !== this.lastTimerText) {
+        this.lastTimerText = timerText;
+        this.lastTimerTenths = Math.round(Number(fixed) * 10);
+        this.timerEl.textContent = timerText;
+      }
     }
 
-    const muteText = muted ? "Sound: Off" : "Sound: On";
-    if (muteText !== this.lastMuteText) {
-      this.lastMuteText = muteText;
-      this.muteBtn.textContent = muteText;
+    if (muted !== this.lastMuted) {
+      this.lastMuted = muted;
+      this.muteBtn.textContent = muted ? "Sound: Off" : "Sound: On";
     }
 
-    const pauseText = state.mode === "paused" ? "Resume" : "Pause";
-    if (pauseText !== this.lastPauseText) {
-      this.lastPauseText = pauseText;
-      this.pauseBtn.textContent = pauseText;
+    const isPaused = state.mode === "paused";
+    if (isPaused !== this.lastPaused) {
+      this.lastPaused = isPaused;
+      this.pauseBtn.textContent = isPaused ? "Resume" : "Pause";
     }
 
     const touchActive = state.mode === "playing";
@@ -230,31 +271,49 @@ export class HudController {
   private syncOverlayStats(state: SimState): void {
     const stage = getCurrentStage(state);
 
-    const statScoreText = `${state.score}`;
-    if (statScoreText !== this.lastStatScoreText) {
-      this.lastStatScoreText = statScoreText;
-      this.statScoreEl.textContent = statScoreText;
+    if (state.score !== this.lastStatScore) {
+      this.lastStatScore = state.score;
+      this.statScoreEl.textContent = `${state.score}`;
     }
 
-    let statShardsText: string;
+    let statShardsCollected: number;
+    let statShardsTotal: number;
     if (state.mode === "victory") {
-      let totalAvailable = 0;
+      statShardsTotal = 0;
       for (const s of state.stages) {
-        totalAvailable += s.shards.length;
+        statShardsTotal += s.shards.length;
       }
-      statShardsText = `${state.totalShardsCollected}/${totalAvailable}`;
+      statShardsCollected = state.totalShardsCollected;
     } else {
-      statShardsText = `${state.collectedShardIds.length}/${stage.shards.length}`;
+      statShardsCollected = state.collectedShardIds.length;
+      statShardsTotal = stage.shards.length;
     }
-    if (statShardsText !== this.lastStatShardsText) {
-      this.lastStatShardsText = statShardsText;
-      this.statShardsEl.textContent = statShardsText;
+    if (
+      statShardsCollected !== this.lastStatShardsCollected ||
+      statShardsTotal !== this.lastStatShardsTotal
+    ) {
+      this.lastStatShardsCollected = statShardsCollected;
+      this.lastStatShardsTotal = statShardsTotal;
+      this.statShardsEl.textContent = `${statShardsCollected}/${statShardsTotal}`;
     }
 
-    const statTimeText = `${(state.mode === "victory" ? state.totalTime : state.stageTime).toFixed(1)}s`;
-    if (statTimeText !== this.lastStatTimeText) {
-      this.lastStatTimeText = statTimeText;
-      this.statTimeEl.textContent = statTimeText;
+    const statTime = state.mode === "victory" ? state.totalTime : state.stageTime;
+    if (
+      statTime !== this.lastStatTimeRaw &&
+      !(
+        this.lastStatTimeText !== null &&
+        statTime >= 0 &&
+        Math.abs(statTime - this.lastStatTimeTenths / 10) <= 0.049
+      )
+    ) {
+      this.lastStatTimeRaw = statTime;
+      const fixed = statTime.toFixed(1);
+      const statTimeText = `${fixed}s`;
+      if (statTimeText !== this.lastStatTimeText) {
+        this.lastStatTimeText = statTimeText;
+        this.lastStatTimeTenths = Math.round(Number(fixed) * 10);
+        this.statTimeEl.textContent = statTimeText;
+      }
     }
   }
 

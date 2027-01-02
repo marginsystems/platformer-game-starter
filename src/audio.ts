@@ -68,6 +68,9 @@ export class AudioEngine {
   public setMuted(nextMuted: boolean): void {
     this.muted = nextMuted;
     this.persist();
+    if (nextMuted) {
+      this.suspend();
+    }
   }
 
   public toggleMute(): boolean {
@@ -76,6 +79,21 @@ export class AudioEngine {
       this.unlock();
     }
     return this.muted;
+  }
+
+  public suspend(): void {
+    if (this.disposed || !this.ctx) return;
+    if (this.ctx.state === "running") {
+      this.ctx.suspend().catch(() => {});
+    }
+  }
+
+  public resume(): void {
+    if (this.disposed || this.muted || !this.ctx) return;
+    const state = this.ctx.state as string;
+    if (state === "suspended" || state === "interrupted") {
+      this.ctx.resume().catch(() => {});
+    }
   }
 
   public unlock(): void {
@@ -87,7 +105,8 @@ export class AudioEngine {
       if (!AudioCtor) return;
       this.ctx = new AudioCtor();
     }
-    if (this.ctx.state === "suspended") {
+    const state = this.ctx.state as string;
+    if (state === "suspended" || state === "interrupted") {
       this.ctx.resume().catch(() => {});
     }
   }
@@ -180,6 +199,19 @@ export class AudioEngine {
     gain.gain.linearRampToValueAtTime(peakGain, startTime + 0.015);
     gain.gain.exponentialRampToValueAtTime(0.0001, startTime + duration);
 
+    osc.onended = () => {
+      osc.onended = null;
+      try {
+        osc.disconnect();
+      } catch {
+        // Ignore already-disconnected node
+      }
+      try {
+        gain.disconnect();
+      } catch {
+        // Ignore already-disconnected node
+      }
+    };
     osc.connect(gain);
     gain.connect(ctx.destination);
     osc.start(startTime);

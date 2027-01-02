@@ -104,9 +104,15 @@ function main(): void {
       handleRestartStage(true);
     },
     onTouchDir: (dir, pressed) => {
+      if (pressed) {
+        audio.unlock();
+      }
       touchDirs[dir] = pressed;
     },
     onTouchJump: (pressed) => {
+      if (pressed) {
+        audio.unlock();
+      }
       if (pressed && !touchJumpHeld) {
         jumpQueued = true;
       }
@@ -122,6 +128,7 @@ function main(): void {
     touchDirs.right = false;
     touchJumpHeld = false;
     jumpQueued = false;
+    hud.clearTouchActive();
   };
 
   // Clicking the canvas center directly starts gameplay from title screen
@@ -144,6 +151,10 @@ function main(): void {
       hud.showToast(muted ? "Audio Muted" : "Audio Enabled");
       hud.sync(state, muted);
       return;
+    }
+
+    if (!e.repeat) {
+      audio.unlock();
     }
 
     if ((e.code === "KeyP" || e.code === "Escape") && !e.repeat) {
@@ -187,13 +198,16 @@ function main(): void {
   };
   window.addEventListener("resize", onResize);
 
-  const rendererName = scene.getRendererInfo();
+  let cachedRendererName: string | null = null;
 
   // Read-only debug snapshot for automated browser playability verification
   Object.defineProperty(window, "__GAME_DEBUG__", {
     configurable: true,
     enumerable: true,
     get: () => {
+      if (cachedRendererName === null) {
+        cachedRendererName = scene.getRendererInfo();
+      }
       const stage = getCurrentStage(state);
       return Object.freeze({
         mode: state.mode,
@@ -209,7 +223,7 @@ function main(): void {
         falls: state.falls,
         muted: audio.isMuted(),
         fps: Math.round(smoothedFps),
-        renderer: rendererName,
+        renderer: cachedRendererName,
         player: Object.freeze({
           x: Number(state.player.x.toFixed(3)),
           y: Number(state.player.y.toFixed(3)),
@@ -240,30 +254,41 @@ function main(): void {
     scene.dispose();
   };
 
+  const frameInput: InputState = {
+    moveX: 0,
+    moveZ: 0,
+    jumpHeld: false,
+    jumpPressed: false
+  };
+
   const lifecycle = new FrameLifecycleController({
     window,
     document,
     canvas,
-    onPause: clearInputs,
+    onPause: () => {
+      clearInputs();
+      audio.suspend();
+    },
+    onResume: () => {
+      audio.resume();
+    },
+    onContextRestored: () => {
+      scene.resize(window.innerWidth, window.innerHeight, true);
+    },
     onFrame: (rawDt) => {
       smoothedFps = smoothedFps * 0.9 + (1 / rawDt) * 0.1;
 
-      const moveX =
+      frameInput.moveX =
         (heldCodes.has("KeyD") || heldCodes.has("ArrowRight") || touchDirs.right ? 1 : 0) -
         (heldCodes.has("KeyA") || heldCodes.has("ArrowLeft") || touchDirs.left ? 1 : 0);
-      const moveZ =
+      frameInput.moveZ =
         (heldCodes.has("KeyS") || heldCodes.has("ArrowDown") || touchDirs.down ? 1 : 0) -
         (heldCodes.has("KeyW") || heldCodes.has("ArrowUp") || touchDirs.up ? 1 : 0);
-
-      const input: InputState = {
-        moveX,
-        moveZ,
-        jumpHeld: heldCodes.has("Space") || touchJumpHeld,
-        jumpPressed: jumpQueued
-      };
+      frameInput.jumpHeld = heldCodes.has("Space") || touchJumpHeld;
+      frameInput.jumpPressed = jumpQueued;
       jumpQueued = false;
 
-      const events = stepSim(state, input, rawDt);
+      const events = stepSim(state, frameInput, rawDt);
       if (events.length > 0) {
         scene.triggerEvents(events);
         let runCompleted = false;

@@ -98,6 +98,54 @@ function sampleStagePoses(stage: StageDef, elapsed: number): PlatformPose[] {
   return stage.platforms.map((platform) => samplePlatformPose(platform, elapsed));
 }
 
+function updateStagePosesInPlace(
+  stage: StageDef,
+  elapsed: number,
+  poses: PlatformPose[]
+): void {
+  const count = stage.platforms.length;
+  if (poses.length !== count) {
+    poses.length = 0;
+    for (let i = 0; i < count; i++) {
+      poses.push(samplePlatformPose(stage.platforms[i], elapsed));
+    }
+    return;
+  }
+
+  for (let i = 0; i < count; i++) {
+    const def = stage.platforms[i];
+    const motion = def.motion;
+    if (!motion) continue;
+    const pose = poses[i];
+    const angle = elapsed * motion.speed + (motion.phase ?? 0);
+    const offset = Math.sin(angle) * motion.amplitude;
+    const velocity = Math.cos(angle) * motion.amplitude * motion.speed;
+
+    if (motion.axis === "x") {
+      pose.x = def.pos[0] + offset;
+      pose.topY = def.pos[1];
+      pose.z = def.pos[2];
+      pose.vx = velocity;
+      pose.vy = 0;
+      pose.vz = 0;
+    } else if (motion.axis === "y") {
+      pose.x = def.pos[0];
+      pose.topY = def.pos[1] + offset;
+      pose.z = def.pos[2];
+      pose.vx = 0;
+      pose.vy = velocity;
+      pose.vz = 0;
+    } else {
+      pose.x = def.pos[0];
+      pose.topY = def.pos[1];
+      pose.z = def.pos[2] + offset;
+      pose.vx = 0;
+      pose.vy = 0;
+      pose.vz = velocity;
+    }
+  }
+}
+
 function makePlayerAt(spawn: Vec3): PlayerState {
   return {
     x: spawn[0],
@@ -275,7 +323,7 @@ export function stepSim(state: SimState, input: InputState, rawDt: number): SimE
   // Even on title or stage_clear screens, advance ambient platform animation cleanly
   if (state.mode === "title" || state.mode === "victory") {
     state.elapsed += dt;
-    state.platformPoses = sampleStagePoses(stage, state.elapsed);
+    updateStagePosesInPlace(stage, state.elapsed, state.platformPoses);
     state.player.squash = approach(state.player.squash, 0, dt * 5);
     return events;
   }
@@ -287,7 +335,7 @@ export function stepSim(state: SimState, input: InputState, rawDt: number): SimE
   if (state.mode === "stage_clear") {
     state.elapsed += dt;
     state.stageClearTimer += dt;
-    state.platformPoses = sampleStagePoses(stage, state.elapsed);
+    updateStagePosesInPlace(stage, state.elapsed, state.platformPoses);
     state.player.squash = approach(state.player.squash, 0, dt * 5);
     if (state.stageClearTimer >= STAGE_CLEAR_AUTO_ADVANCE_S) {
       advanceToNextStage(state);
@@ -296,29 +344,41 @@ export function stepSim(state: SimState, input: InputState, rawDt: number): SimE
   }
 
   // Active playing mode
-  const prevPoses = state.platformPoses;
-  state.elapsed += dt;
-  state.stageTime += dt;
-  state.totalTime += dt;
-  const nextPoses = sampleStagePoses(stage, state.elapsed);
-  state.platformPoses = nextPoses;
-
   const p = state.player;
   const cfg = state.config;
   const wasGrounded = p.grounded;
+
+  const supportIdx =
+    p.grounded &&
+    p.groundPlatformIndex >= 0 &&
+    p.groundPlatformIndex < state.platformPoses.length
+      ? p.groundPlatformIndex
+      : -1;
+  let prevSupportX = 0;
+  let prevSupportTopY = 0;
+  let prevSupportZ = 0;
+  if (supportIdx >= 0) {
+    const prevPose = state.platformPoses[supportIdx];
+    prevSupportX = prevPose.x;
+    prevSupportTopY = prevPose.topY;
+    prevSupportZ = prevPose.z;
+  }
+
+  state.elapsed += dt;
+  state.stageTime += dt;
+  state.totalTime += dt;
+  updateStagePosesInPlace(stage, state.elapsed, state.platformPoses);
+  const nextPoses = state.platformPoses;
 
   p.squash = approach(p.squash, 0, dt * 6.5);
   p.jumpPadCooldown = Math.max(0, p.jumpPadCooldown - dt);
 
   // Carry player cleanly with their supporting platform before player motion
-  if (p.grounded && p.groundPlatformIndex >= 0 && p.groundPlatformIndex < nextPoses.length) {
-    const prevPose = prevPoses[p.groundPlatformIndex];
-    const nextPose = nextPoses[p.groundPlatformIndex];
-    if (prevPose && nextPose) {
-      p.x += nextPose.x - prevPose.x;
-      p.y += nextPose.topY - prevPose.topY;
-      p.z += nextPose.z - prevPose.z;
-    }
+  if (supportIdx >= 0 && supportIdx < nextPoses.length) {
+    const nextPose = nextPoses[supportIdx];
+    p.x += nextPose.x - prevSupportX;
+    p.y += nextPose.topY - prevSupportTopY;
+    p.z += nextPose.z - prevSupportZ;
   }
 
   // Coyote and jump buffer timers

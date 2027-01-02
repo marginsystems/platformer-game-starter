@@ -1,4 +1,5 @@
 import * as THREE from "three";
+import { mergeGeometries } from "three/examples/jsm/utils/BufferGeometryUtils.js";
 import type { GameConfig } from "./config.js";
 import type { PlatformDef, StageDef } from "./levels.js";
 import { disposeThreeResources } from "./lifecycle.js";
@@ -14,6 +15,10 @@ import { getCurrentStage, type SimEvent, type SimState } from "./sim.js";
 
 export { BASE_CAMERA_FOV, MAX_PORTRAIT_CAMERA_FOV, resolveCameraFov };
 
+const CLOUD_CLUSTER_COUNT = 24;
+const CLOUD_PUFF_COUNT = 96;
+const PARTICLE_POOL_SIZE = 84;
+
 export function freezeStaticObject(obj: THREE.Object3D): void {
   obj.updateMatrix();
   obj.matrixAutoUpdate = false;
@@ -24,6 +29,14 @@ export function freezeStaticSubtree(root: THREE.Object3D): void {
     obj.updateMatrix();
     obj.matrixAutoUpdate = false;
   });
+}
+
+function freezeStaticLeaf(obj: THREE.Object3D): void {
+  obj.updateMatrix();
+  obj.matrixAutoUpdate = false;
+  obj.matrixWorldAutoUpdate = true;
+  obj.updateMatrixWorld(true);
+  obj.matrixWorldAutoUpdate = false;
 }
 
 /**
@@ -43,14 +56,261 @@ export function configurePlatformMatrixPolicy(
   return true;
 }
 
+export function patchInstancedParticleShader(shader: {
+  vertexShader: string;
+  fragmentShader: string;
+}): void {
+  const vertCommonAnchor = "#include <common>";
+  const vertBeginAnchor = "#include <begin_vertex>";
+  const fragCommonAnchor = "#include <common>";
+  const fragColorAnchor = "#include <color_fragment>";
+
+  if (
+    !shader.vertexShader.includes(vertCommonAnchor) ||
+    !shader.vertexShader.includes(vertBeginAnchor) ||
+    !shader.fragmentShader.includes(fragCommonAnchor) ||
+    !shader.fragmentShader.includes(fragColorAnchor)
+  ) {
+    throw new Error("Unexpected MeshBasicMaterial shader anchors for instanced particles");
+  }
+
+  shader.vertexShader = shader.vertexShader
+    .replace(
+      vertCommonAnchor,
+      `${vertCommonAnchor}\nattribute float aOpacity;\nvarying float vInstanceOpacity;`
+    )
+    .replace(
+      vertBeginAnchor,
+      `${vertBeginAnchor}\nvInstanceOpacity = aOpacity;`
+    );
+
+  shader.fragmentShader = shader.fragmentShader
+    .replace(
+      fragCommonAnchor,
+      `${fragCommonAnchor}\nvarying float vInstanceOpacity;`
+    )
+    .replace(
+      fragColorAnchor,
+      `${fragColorAnchor}\ndiffuseColor.a *= vInstanceOpacity;`
+    );
+}
+
+function extractSubGeometryByGroups(
+  src: THREE.BufferGeometry,
+  groups: readonly { start: number; count: number }[]
+): THREE.BufferGeometry {
+  const out = new THREE.BufferGeometry();
+  const attrNames = Object.keys(src.attributes);
+
+  if (src.index) {
+    const srcIndex = src.index.array;
+    let totalIndices = 0;
+    for (const g of groups) {
+      totalIndices += g.count;
+    }
+
+    const remap = new Map<number, number>();
+    const keptVertices: number[] = [];
+    const newIndices = new Array<number>(totalIndices);
+    let write = 0;
+
+    for (const g of groups) {
+      const end = g.start + g.count;
+      for (let i = g.start; i < end; i++) {
+        const origV = srcIndex[i];
+        let mappedV = remap.get(origV);
+        if (mappedV === undefined) {
+          mappedV = keptVertices.length;
+          remap.set(origV, mappedV);
+          keptVertices.push(origV);
+        }
+        newIndices[write++] = mappedV;
+      }
+    }
+
+    const vertCount = keptVertices.length;
+    for (const name of attrNames) {
+      const attr = src.attributes[name] as THREE.BufferAttribute;
+      const itemSize = attr.itemSize;
+      const srcArr = attr.array;
+      const ArrayCtor = srcArr.constructor as new (len: number) => THREE.TypedArray;
+      const dstArr = new ArrayCtor(vertCount * itemSize);
+      for (let i = 0; i < vertCount; i++) {
+        const srcOffset = keptVertices[i] * itemSize;
+        const dstOffset = i * itemSize;
+        for (let c = 0; c < itemSize; c++) {
+          dstArr[dstOffset + c] = srcArr[srcOffset + c];
+        }
+      }
+      out.setAttribute(name, new THREE.BufferAttribute(dstArr, itemSize, attr.normalized));
+    }
+    out.setIndex(newIndices);
+  } else {
+    let totalVerts = 0;
+    for (const g of groups) {
+      totalVerts += g.count;
+    }
+    for (const name of attrNames) {
+      const attr = src.attributes[name] as THREE.BufferAttribute;
+      const itemSize = attr.itemSize;
+      const srcArr = attr.array;
+      const ArrayCtor = srcArr.constructor as new (len: number) => THREE.TypedArray;
+      const dstArr = new ArrayCtor(totalVerts * itemSize);
+      let write = 0;
+      for (const g of groups) {
+        const start = g.start * itemSize;
+        const len = g.count * itemSize;
+        for (let i = 0; i < len; i++) {
+          dstArr[write + i] = srcArr[start + i];
+        }
+        write += len;
+      }
+      out.setAttribute(name, new THREE.BufferAttribute(dstArr, itemSize, attr.normalized));
+    }
+  }
+
+  return out;
+}
+
+interface StaticMergeBucket {
+  material: THREE.Material;
+  castShadow: boolean;
+  receiveShadow: boolean;
+  geometries: THREE.BufferGeometry[];
+}
+
+class StaticBucketCollector {
+  private readonly buckets = new Map<THREE.Material, Map<number, StaticMergeBucket>>();
+
+  private getBucket(
+    material: THREE.Material,
+    castShadow: boolean,
+    receiveShadow: boolean
+  ): StaticMergeBucket {
+    let byFlags = this.buckets.get(material);
+    if (!byFlags) {
+      byFlags = new Map<number, StaticMergeBucket>();
+      this.buckets.set(material, byFlags);
+    }
+    const flagKey = (castShadow ? 2 : 0) | (receiveShadow ? 1 : 0);
+    let bucket = byFlags.get(flagKey);
+    if (!bucket) {
+      bucket = { material, castShadow, receiveShadow, geometries: [] };
+      byFlags.set(flagKey, bucket);
+    }
+    return bucket;
+  }
+
+  public addObjectTree(
+    root: THREE.Object3D,
+    sharedGeometries: ReadonlySet<THREE.BufferGeometry>
+  ): void {
+    root.updateMatrixWorld(true);
+    const sourceGeosToDispose = new Set<THREE.BufferGeometry>();
+
+    root.traverse((obj) => {
+      if (!(obj instanceof THREE.Mesh)) return;
+      const srcGeo = obj.geometry;
+      if (!sharedGeometries.has(srcGeo)) {
+        sourceGeosToDispose.add(srcGeo);
+      }
+
+      if (Array.isArray(obj.material)) {
+        const matGroups = new Map<THREE.Material, Array<{ start: number; count: number }>>();
+        for (const g of srcGeo.groups) {
+          const mat = obj.material[g.materialIndex ?? 0];
+          if (!mat) continue;
+          let list = matGroups.get(mat);
+          if (!list) {
+            list = [];
+            matGroups.set(mat, list);
+          }
+          list.push(g);
+        }
+        for (const [mat, groups] of matGroups) {
+          const subGeo = extractSubGeometryByGroups(srcGeo, groups);
+          subGeo.applyMatrix4(obj.matrixWorld);
+          this.getBucket(mat, obj.castShadow, obj.receiveShadow).geometries.push(subGeo);
+        }
+      } else {
+        const baked = srcGeo.clone();
+        baked.clearGroups();
+        baked.applyMatrix4(obj.matrixWorld);
+        this.getBucket(obj.material, obj.castShadow, obj.receiveShadow).geometries.push(baked);
+      }
+    });
+
+    for (const geo of sourceGeosToDispose) {
+      geo.dispose();
+    }
+  }
+
+  public flushToGroup(target: THREE.Group): void {
+    for (const byFlags of this.buckets.values()) {
+      for (const bucket of byFlags.values()) {
+        const geos = bucket.geometries;
+        if (geos.length === 0) continue;
+
+        let mergedGeo: THREE.BufferGeometry;
+        if (geos.length === 1) {
+          mergedGeo = geos[0];
+          mergedGeo.clearGroups();
+        } else {
+          let hasIndexed = false;
+          let hasNonIndexed = false;
+          for (const g of geos) {
+            if (g.index !== null) {
+              hasIndexed = true;
+            } else {
+              hasNonIndexed = true;
+            }
+          }
+          if (hasIndexed && hasNonIndexed) {
+            for (let i = 0; i < geos.length; i++) {
+              const g = geos[i];
+              if (g.index !== null) {
+                const nonIndexed = g.toNonIndexed();
+                g.dispose();
+                geos[i] = nonIndexed;
+              }
+            }
+          }
+          for (const g of geos) {
+            g.clearGroups();
+          }
+
+          const merged = mergeGeometries(geos, false);
+          for (const g of geos) {
+            g.dispose();
+          }
+          if (!merged) {
+            throw new Error("Failed to merge static stage geometry bucket");
+          }
+          mergedGeo = merged;
+        }
+
+        const mesh = new THREE.Mesh(mergedGeo, bucket.material);
+        mesh.castShadow = bucket.castShadow;
+        mesh.receiveShadow = bucket.receiveShadow;
+        target.add(mesh);
+        freezeStaticLeaf(mesh);
+      }
+    }
+    this.buckets.clear();
+  }
+}
+
 interface MovingPlatformEntry {
   index: number;
   group: THREE.Group;
 }
 
 interface Particle {
-  mesh: THREE.Mesh;
-  mat: THREE.MeshBasicMaterial;
+  x: number;
+  y: number;
+  z: number;
+  rx: number;
+  ry: number;
   vx: number;
   vy: number;
   vz: number;
@@ -58,20 +318,21 @@ interface Particle {
   maxLife: number;
   scale: number;
   gravity: number;
+  color: THREE.Color;
 }
 
-interface ShardVisual {
+interface ShardData {
   id: string;
-  group: THREE.Group;
-  crystal: THREE.Mesh;
-  halo: THREE.Mesh;
+  x: number;
   baseY: number;
+  z: number;
   phase: number;
 }
 
 interface JumpPadVisual {
-  group: THREE.Group;
   pulseRing: THREE.Mesh;
+  pulseMat: THREE.MeshBasicMaterial;
+  baseY: number;
   phase: number;
 }
 
@@ -82,10 +343,13 @@ interface CheckpointVisual {
   beacon: THREE.Mesh;
   beaconMat: THREE.MeshBasicMaterial;
   baseY: number;
+  active: boolean;
 }
 
 interface CloudCluster {
-  group: THREE.Group;
+  startIndex: number;
+  puffCount: number;
+  x: number;
   speed: number;
   minX: number;
   maxX: number;
@@ -108,8 +372,8 @@ function makeGrassTexture(): THREE.CanvasTexture {
 
   // Sunlit grass blade speckles
   for (let i = 0; i < 420; i++) {
-    const px = ((i * 73) % 256);
-    const py = ((i * 137) % 256);
+    const px = (i * 73) % 256;
+    const py = (i * 137) % 256;
     ctx.fillStyle = i % 3 === 0 ? "rgba(187, 247, 208, 0.45)" : "rgba(21, 128, 61, 0.25)";
     ctx.fillRect(px, py, 3, 6);
   }
@@ -239,16 +503,40 @@ export class SkyhopScene {
   private readonly stoneBodyMat: THREE.MeshStandardMaterial;
   private readonly underRockMat: THREE.MeshStandardMaterial;
   private readonly movingDeckMat: THREE.MeshStandardMaterial;
+  private readonly trunkMat: THREE.MeshStandardMaterial;
+  private readonly leafMatA: THREE.MeshStandardMaterial;
+  private readonly leafMatB: THREE.MeshStandardMaterial;
+  private readonly goldMat: THREE.MeshStandardMaterial;
+  private readonly thrusterMat: THREE.MeshStandardMaterial;
+  private readonly crystalMat: THREE.MeshStandardMaterial;
+  private readonly haloMat: THREE.MeshBasicMaterial;
+  private readonly jumpPadBaseMat: THREE.MeshStandardMaterial;
+  private readonly jumpPadRingMat: THREE.MeshStandardMaterial;
+  private readonly portalRingMat: THREE.MeshStandardMaterial;
+  private readonly vortexMat: THREE.MeshBasicMaterial;
+
+  private readonly thrusterGeo: THREE.ConeGeometry;
+  private readonly crystalGeo: THREE.OctahedronGeometry;
+  private readonly haloGeo: THREE.TorusGeometry;
+
+  private readonly sharedStageMaterials: ReadonlySet<THREE.Material>;
+  private readonly sharedStageGeometries: ReadonlySet<THREE.BufferGeometry>;
 
   private readonly stageGroup = new THREE.Group();
-  private readonly cloudsGroup = new THREE.Group();
+  private readonly cloudMesh: THREE.InstancedMesh;
   private readonly clouds: CloudCluster[] = [];
+  private readonly cloudPuffLocalX = new Float32Array(CLOUD_PUFF_COUNT);
 
   private movingPlatforms: MovingPlatformEntry[] = [];
-  private shards: ShardVisual[] = [];
+  private shards: ShardData[] = [];
+  private shardCrystalMesh: THREE.InstancedMesh | null = null;
+  private shardHaloMesh: THREE.InstancedMesh | null = null;
+  private shardSortIndices = new Int32Array(16);
+  private shardSortYs = new Float32Array(16);
+  private shardSortDepths = new Float32Array(16);
+
   private jumpPads: JumpPadVisual[] = [];
   private checkpoints: CheckpointVisual[] = [];
-  private portalGroup: THREE.Group | null = null;
   private portalVortex: THREE.Mesh | null = null;
   private portalRing: THREE.Mesh | null = null;
 
@@ -262,12 +550,29 @@ export class SkyhopScene {
   private readonly shadowBlob: THREE.Mesh;
 
   private readonly particles: Particle[] = [];
+  private readonly particleMesh: THREE.InstancedMesh;
+  private readonly particleOpacities = new Float32Array(PARTICLE_POOL_SIZE);
+  private readonly particleOpacityAttr: THREE.InstancedBufferAttribute;
+  private readonly particleSortIndices = new Int32Array(PARTICLE_POOL_SIZE);
+  private readonly particleSortDepths = new Float32Array(PARTICLE_POOL_SIZE);
   private particleCursor = 0;
+
+  private readonly tmpPos = new THREE.Vector3();
+  private readonly tmpEuler = new THREE.Euler(0, 0, 0, "XYZ");
+  private readonly tmpQuat = new THREE.Quaternion();
+  private readonly tmpScale = new THREE.Vector3();
+  private readonly tmpMatrix = new THREE.Matrix4();
+  private readonly tmpColor = new THREE.Color();
+  private readonly desiredCam = new THREE.Vector3();
+  private readonly desiredLook = new THREE.Vector3();
 
   private builtStageId = "";
   private camPos = new THREE.Vector3(0, 8, 14);
   private camTarget = new THREE.Vector3(0, 1.5, -4);
   private doubleJumpSpin = 0;
+  private lastWidth = 0;
+  private lastHeight = 0;
+  private lastPixelRatio = 0;
   private disposed = false;
 
   constructor(
@@ -282,10 +587,18 @@ export class SkyhopScene {
       powerPreference: "high-performance",
       preserveDrawingBuffer: false
     });
-    this.renderer.setPixelRatio(
-      resolvePixelRatio(window.devicePixelRatio, this.renderTier.maxPixelRatio)
+    const initialWidth = Math.max(1, window.innerWidth);
+    const initialHeight = Math.max(1, window.innerHeight);
+    const initialDpr = resolvePixelRatio(
+      window.devicePixelRatio,
+      this.renderTier.maxPixelRatio
     );
-    this.renderer.setSize(window.innerWidth, window.innerHeight, false);
+    this.lastWidth = initialWidth;
+    this.lastHeight = initialHeight;
+    this.lastPixelRatio = initialDpr;
+
+    this.renderer.setPixelRatio(initialDpr);
+    this.renderer.setSize(initialWidth, initialHeight, false);
     this.renderer.shadowMap.enabled = true;
     this.renderer.shadowMap.type = this.renderTier.shadowMapType;
     this.renderer.toneMapping = THREE.ACESFilmicToneMapping;
@@ -295,8 +608,7 @@ export class SkyhopScene {
     this.scene = new THREE.Scene();
     this.scene.fog = new THREE.FogExp2(new THREE.Color(config.sky.fog), 0.0085);
 
-    const initialAspect =
-      Math.max(1, window.innerWidth) / Math.max(1, window.innerHeight);
+    const initialAspect = initialWidth / initialHeight;
     this.camera = new THREE.PerspectiveCamera(
       resolveCameraFov(BASE_CAMERA_FOV, initialAspect),
       initialAspect,
@@ -334,7 +646,7 @@ export class SkyhopScene {
     rimLight.position.set(-20, 14, -22);
     this.scene.add(rimLight);
 
-    // Shared procedural PBR textures & materials
+    // Shared procedural PBR textures, materials, and reusable stage geometries
     this.grassTex = makeGrassTexture();
     this.stoneTex = makeStoneTexture();
     this.movingTex = makeMovingDeckTexture();
@@ -372,10 +684,100 @@ export class SkyhopScene {
       roughness: 0.55,
       metalness: 0.16
     });
+    this.trunkMat = new THREE.MeshStandardMaterial({
+      color: 0x854d0e,
+      roughness: 0.9
+    });
+    this.leafMatA = new THREE.MeshStandardMaterial({
+      color: 0x15803d,
+      roughness: 0.78,
+      flatShading: true
+    });
+    this.leafMatB = new THREE.MeshStandardMaterial({
+      color: 0x16a34a,
+      roughness: 0.75,
+      flatShading: true
+    });
+    this.goldMat = new THREE.MeshStandardMaterial({
+      color: 0xf59e0b,
+      roughness: 0.38,
+      metalness: 0.35
+    });
+    this.thrusterMat = new THREE.MeshStandardMaterial({
+      color: 0x22d3ee,
+      emissive: 0x06b6d4,
+      emissiveIntensity: 0.9,
+      roughness: 0.2
+    });
+    this.crystalMat = new THREE.MeshStandardMaterial({
+      color: 0xfbbf24,
+      emissive: 0xf59e0b,
+      emissiveIntensity: 0.65,
+      roughness: 0.18,
+      metalness: 0.32
+    });
+    this.haloMat = new THREE.MeshBasicMaterial({
+      color: 0xfef08a,
+      transparent: true,
+      opacity: 0.72
+    });
+    this.jumpPadBaseMat = new THREE.MeshStandardMaterial({
+      color: 0x334155,
+      roughness: 0.45,
+      metalness: 0.45
+    });
+    this.jumpPadRingMat = new THREE.MeshStandardMaterial({
+      color: 0x22d3ee,
+      emissive: 0x06b6d4,
+      emissiveIntensity: 1.15,
+      roughness: 0.2
+    });
+    this.portalRingMat = new THREE.MeshStandardMaterial({
+      color: 0xfde047,
+      emissive: 0xf59e0b,
+      emissiveIntensity: 1.25,
+      roughness: 0.2,
+      metalness: 0.4
+    });
+    this.vortexMat = new THREE.MeshBasicMaterial({
+      color: 0x38bdf8,
+      transparent: true,
+      opacity: 0.55,
+      side: THREE.DoubleSide
+    });
+
+    this.thrusterGeo = new THREE.ConeGeometry(0.7, 0.9, 6);
+    this.crystalGeo = new THREE.OctahedronGeometry(0.42, 0);
+    this.haloGeo = new THREE.TorusGeometry(0.62, 0.04, 8, 24);
+
+    this.sharedStageMaterials = new Set<THREE.Material>([
+      this.grassMat,
+      this.grassSideMat,
+      this.stoneTopMat,
+      this.stoneBodyMat,
+      this.underRockMat,
+      this.movingDeckMat,
+      this.trunkMat,
+      this.leafMatA,
+      this.leafMatB,
+      this.goldMat,
+      this.thrusterMat,
+      this.crystalMat,
+      this.haloMat,
+      this.jumpPadBaseMat,
+      this.jumpPadRingMat,
+      this.portalRingMat,
+      this.vortexMat
+    ]);
+    this.sharedStageGeometries = new Set<THREE.BufferGeometry>([
+      this.thrusterGeo,
+      this.crystalGeo,
+      this.haloGeo
+    ]);
 
     this.scene.add(this.stageGroup);
-    this.scene.add(this.cloudsGroup);
-    this.buildClouds();
+    this.cloudMesh = this.buildClouds();
+    this.scene.add(this.cloudMesh);
 
     // Articulated geometric runner character + contact shadow blob
     this.scarfTail = this.buildPlayerCharacter();
@@ -393,7 +795,30 @@ export class SkyhopScene {
     this.shadowBlob.rotation.x = -Math.PI / 2;
     this.scene.add(this.shadowBlob);
 
-    this.initParticlePool();
+    const { mesh: particleMesh, opacityAttr } = this.initParticlePool();
+    this.particleMesh = particleMesh;
+    this.particleOpacityAttr = opacityAttr;
+    this.scene.add(this.particleMesh);
+
+    // Freeze scene & stageGroup local matrices (keeping matrixWorldAutoUpdate = true)
+    // to stop the full-scene force=true updateMatrixWorld cascade every frame.
+    freezeStaticObject(this.stageGroup);
+    freezeStaticObject(this.scene);
+    this.scene.updateMatrixWorld(true);
+
+    // Freeze guaranteed static leaves so matrixWorldAutoUpdate = false skips them completely.
+    freezeStaticLeaf(hemi);
+    freezeStaticLeaf(rimLight);
+    freezeStaticLeaf(this.cloudMesh);
+    freezeStaticLeaf(this.particleMesh);
+
+    // Precompile the instanced particle shader once during boot (eliminates first-jump hitch).
+    this.camera.position.copy(this.camPos);
+    this.camera.lookAt(this.camTarget);
+    this.camera.updateMatrixWorld();
+    this.renderer.compile(this.scene, this.camera);
+    this.particleMesh.count = 0;
+    this.particleMesh.visible = false;
   }
 
   public getRenderTier(): RenderTierSettings {
@@ -413,17 +838,31 @@ export class SkyhopScene {
     return String(gl.getParameter(gl.RENDERER) || "WebGL");
   }
 
-  public resize(width: number, height: number): void {
+  public resize(width: number, height: number, force = false): void {
     if (this.disposed) return;
     const w = Math.max(1, width);
     const h = Math.max(1, height);
+    const dpr = resolvePixelRatio(
+      window.devicePixelRatio,
+      this.renderTier.maxPixelRatio
+    );
+    if (
+      !force &&
+      w === this.lastWidth &&
+      h === this.lastHeight &&
+      dpr === this.lastPixelRatio
+    ) {
+      return;
+    }
+    this.lastWidth = w;
+    this.lastHeight = h;
+    this.lastPixelRatio = dpr;
+
     const aspect = w / h;
     this.camera.aspect = aspect;
     this.camera.fov = resolveCameraFov(BASE_CAMERA_FOV, aspect);
     this.camera.updateProjectionMatrix();
-    this.renderer.setPixelRatio(
-      resolvePixelRatio(window.devicePixelRatio, this.renderTier.maxPixelRatio)
-    );
+    this.renderer.setPixelRatio(dpr);
     this.renderer.setSize(w, h, false);
   }
 
@@ -432,14 +871,8 @@ export class SkyhopScene {
     this.disposed = true;
 
     disposeThreeResources(this.scene, this.renderer, {
-      extraMaterials: [
-        this.grassMat,
-        this.grassSideMat,
-        this.stoneTopMat,
-        this.stoneBodyMat,
-        this.underRockMat,
-        this.movingDeckMat
-      ],
+      extraGeometries: [...this.sharedStageGeometries],
+      extraMaterials: [...this.sharedStageMaterials],
       extraTextures: [
         this.grassTex,
         this.stoneTex,
@@ -450,11 +883,12 @@ export class SkyhopScene {
 
     this.movingPlatforms = [];
     this.shards = [];
+    this.shardCrystalMesh = null;
+    this.shardHaloMesh = null;
     this.jumpPads = [];
     this.checkpoints = [];
     this.clouds.length = 0;
     this.particles.length = 0;
-    this.portalGroup = null;
     this.portalVortex = null;
     this.portalRing = null;
     this.builtStageId = "";
@@ -502,7 +936,7 @@ export class SkyhopScene {
     return new THREE.Mesh(geo, mat);
   }
 
-  private buildClouds(): void {
+  private buildClouds(): THREE.InstancedMesh {
     const cloudMat = new THREE.MeshStandardMaterial({
       color: 0xffffff,
       roughness: 0.95,
@@ -511,32 +945,63 @@ export class SkyhopScene {
       emissiveIntensity: 0.14
     });
     const puffGeo = new THREE.DodecahedronGeometry(1, 1);
+    const mesh = new THREE.InstancedMesh(puffGeo, cloudMat, CLOUD_PUFF_COUNT);
+    mesh.frustumCulled = false;
+    mesh.instanceMatrix.setUsage(THREE.DynamicDrawUsage);
 
-    for (let i = 0; i < 24; i++) {
-      const cluster = new THREE.Group();
+    const arr = mesh.instanceMatrix.array as Float32Array;
+    let puffIndex = 0;
+
+    for (let i = 0; i < CLOUD_CLUSTER_COUNT; i++) {
       const puffs = 3 + (i % 3);
-      for (let j = 0; j < puffs; j++) {
-        const mesh = new THREE.Mesh(puffGeo, cloudMat);
-        const s = 1.4 + ((i + j * 3) % 4) * 0.55;
-        mesh.scale.set(s * 1.35, s * 0.62, s * 1.0);
-        mesh.position.set((j - (puffs - 1) * 0.5) * 1.65, (j % 2) * 0.38, ((j * 7) % 3 - 1) * 0.55);
-        cluster.add(mesh);
-      }
-
       const side = i % 2 === 0 ? -1 : 1;
       const spreadX = side * (16 + ((i * 11) % 34));
       const y = i < 10 ? -6.5 + (i % 4) * 1.7 : 3 + (i % 6) * 3.1;
       const z = 12 - i * 4.2;
-      cluster.position.set(spreadX, y, z);
-      this.cloudsGroup.add(cluster);
+
+      const startIndex = puffIndex;
+      for (let j = 0; j < puffs; j++) {
+        const s = 1.4 + ((i + j * 3) % 4) * 0.55;
+        const localX = (j - (puffs - 1) * 0.5) * 1.65;
+        const localY = (j % 2) * 0.38;
+        const localZ = (((j * 7) % 3) - 1) * 0.55;
+
+        this.cloudPuffLocalX[puffIndex] = localX;
+
+        const base = puffIndex * 16;
+        arr[base] = s * 1.35;
+        arr[base + 1] = 0;
+        arr[base + 2] = 0;
+        arr[base + 3] = 0;
+        arr[base + 4] = 0;
+        arr[base + 5] = s * 0.62;
+        arr[base + 6] = 0;
+        arr[base + 7] = 0;
+        arr[base + 8] = 0;
+        arr[base + 9] = 0;
+        arr[base + 10] = s * 1.0;
+        arr[base + 11] = 0;
+        arr[base + 12] = spreadX + localX;
+        arr[base + 13] = y + localY;
+        arr[base + 14] = z + localZ;
+        arr[base + 15] = 1;
+
+        puffIndex += 1;
+      }
 
       this.clouds.push({
-        group: cluster,
+        startIndex,
+        puffCount: puffs,
+        x: spreadX,
         speed: 0.35 + (i % 5) * 0.14,
         minX: -58,
         maxX: 58
       });
     }
+
+    mesh.count = puffIndex;
+    mesh.instanceMatrix.needsUpdate = true;
+    return mesh;
   }
 
   private buildPlayerCharacter(): THREE.Mesh {
@@ -580,17 +1045,21 @@ export class SkyhopScene {
     const leftLeg = new THREE.Mesh(legGeo, bootMat);
     leftLeg.position.set(0, -0.24, 0);
     leftLeg.castShadow = true;
+    freezeStaticObject(leftLeg);
     const leftBoot = new THREE.Mesh(bootGeo, trimMat);
     leftBoot.position.set(0, -0.47, 0.04);
     leftBoot.castShadow = true;
+    freezeStaticObject(leftBoot);
     this.leftLegPivot.add(leftLeg, leftBoot);
 
     const rightLeg = new THREE.Mesh(legGeo, bootMat);
     rightLeg.position.set(0, -0.24, 0);
     rightLeg.castShadow = true;
+    freezeStaticObject(rightLeg);
     const rightBoot = new THREE.Mesh(bootGeo, trimMat);
     rightBoot.position.set(0, -0.47, 0.04);
     rightBoot.castShadow = true;
+    freezeStaticObject(rightBoot);
     this.rightLegPivot.add(rightLeg, rightBoot);
 
     // Torso
@@ -598,17 +1067,26 @@ export class SkyhopScene {
     torso.position.set(0, 0.82, 0);
     torso.castShadow = true;
     torso.receiveShadow = true;
+    freezeStaticObject(torso);
 
-    const belt = new THREE.Mesh(new THREE.BoxGeometry(0.58, 0.1, 0.38), trimMat);
-    belt.position.set(0, 0.62, 0);
-    belt.castShadow = true;
-
-    const pack = new THREE.Mesh(new THREE.BoxGeometry(0.34, 0.38, 0.18), trimMat);
-    pack.position.set(0, 0.86, -0.22);
-    pack.castShadow = true;
+    // Merge rigid belt + backpack (same trimMat, same castShadow/receiveShadow)
+    const beltGeo = new THREE.BoxGeometry(0.58, 0.1, 0.38);
+    beltGeo.translate(0, 0.62, 0);
+    const packGeo = new THREE.BoxGeometry(0.34, 0.38, 0.18);
+    packGeo.translate(0, 0.86, -0.22);
+    const beltPackGeo = mergeGeometries([beltGeo, packGeo], false);
+    beltGeo.dispose();
+    packGeo.dispose();
+    if (!beltPackGeo) {
+      throw new Error("Failed to merge player belt and pack geometries");
+    }
+    const beltAndPack = new THREE.Mesh(beltPackGeo, trimMat);
+    beltAndPack.castShadow = true;
+    freezeStaticObject(beltAndPack);
 
     const scarfCollar = new THREE.Mesh(new THREE.CylinderGeometry(0.24, 0.27, 0.12, 10), capMat);
     scarfCollar.position.set(0, 1.11, 0);
+    freezeStaticObject(scarfCollar);
 
     const scarfTail = new THREE.Mesh(new THREE.BoxGeometry(0.18, 0.07, 0.38), capMat);
     scarfTail.position.set(0, 1.07, -0.26);
@@ -623,46 +1101,56 @@ export class SkyhopScene {
     const leftArm = new THREE.Mesh(armGeo, tunicMat);
     leftArm.position.set(0, -0.2, 0);
     leftArm.castShadow = true;
+    freezeStaticObject(leftArm);
     const leftHand = new THREE.Mesh(handGeo, skinMat);
     leftHand.position.set(0, -0.44, 0);
+    freezeStaticObject(leftHand);
     this.leftArmPivot.add(leftArm, leftHand);
 
     const rightArm = new THREE.Mesh(armGeo, tunicMat);
     rightArm.position.set(0, -0.2, 0);
     rightArm.castShadow = true;
+    freezeStaticObject(rightArm);
     const rightHand = new THREE.Mesh(handGeo, skinMat);
     rightHand.position.set(0, -0.44, 0);
+    freezeStaticObject(rightHand);
     this.rightArmPivot.add(rightArm, rightHand);
 
-    // Head + explorer cap + visor eyes (+Z is character forward in local space)
+    // Head + merged explorer cap (capTop + capBrim) + visor eyes (+Z is forward)
     const head = new THREE.Mesh(new THREE.BoxGeometry(0.44, 0.42, 0.42), skinMat);
     head.position.set(0, 1.36, 0);
     head.castShadow = true;
+    freezeStaticObject(head);
 
-    const capTop = new THREE.Mesh(new THREE.BoxGeometry(0.48, 0.16, 0.48), capMat);
-    capTop.position.set(0, 1.56, 0);
-    capTop.castShadow = true;
-
-    const capBrim = new THREE.Mesh(new THREE.BoxGeometry(0.44, 0.06, 0.22), capMat);
-    capBrim.position.set(0, 1.49, 0.24);
-    capBrim.castShadow = true;
+    const capTopGeo = new THREE.BoxGeometry(0.48, 0.16, 0.48);
+    capTopGeo.translate(0, 1.56, 0);
+    const capBrimGeo = new THREE.BoxGeometry(0.44, 0.06, 0.22);
+    capBrimGeo.translate(0, 1.49, 0.24);
+    const capGeo = mergeGeometries([capTopGeo, capBrimGeo], false);
+    capTopGeo.dispose();
+    capBrimGeo.dispose();
+    if (!capGeo) {
+      throw new Error("Failed to merge player cap geometries");
+    }
+    const cap = new THREE.Mesh(capGeo, capMat);
+    cap.castShadow = true;
+    freezeStaticObject(cap);
 
     const visor = new THREE.Mesh(new THREE.BoxGeometry(0.36, 0.13, 0.08), visorMat);
     visor.position.set(0, 1.38, 0.2);
+    freezeStaticObject(visor);
 
     this.playerVisual.add(
       this.leftLegPivot,
       this.rightLegPivot,
       torso,
-      belt,
-      pack,
+      beltAndPack,
       scarfCollar,
       scarfTail,
       this.leftArmPivot,
       this.rightArmPivot,
       head,
-      capTop,
-      capBrim,
+      cap,
       visor
     );
 
@@ -670,29 +1158,59 @@ export class SkyhopScene {
     return scarfTail;
   }
 
-  private initParticlePool(): void {
+  private initParticlePool(): {
+    mesh: THREE.InstancedMesh;
+    opacityAttr: THREE.InstancedBufferAttribute;
+  } {
     const geo = new THREE.OctahedronGeometry(0.16, 0);
-    for (let i = 0; i < 84; i++) {
-      const mat = new THREE.MeshBasicMaterial({
-        color: 0xffffff,
-        transparent: true,
-        opacity: 0
-      });
-      const mesh = new THREE.Mesh(geo, mat);
-      mesh.visible = false;
-      this.scene.add(mesh);
+    const opacityAttr = new THREE.InstancedBufferAttribute(this.particleOpacities, 1);
+    opacityAttr.setUsage(THREE.DynamicDrawUsage);
+    geo.setAttribute("aOpacity", opacityAttr);
+
+    const particleMat = new THREE.MeshBasicMaterial({
+      color: 0xffffff,
+      transparent: true,
+      opacity: 1
+    });
+    particleMat.customProgramCacheKey = () => "skyhop-instanced-particle-opacity-v1";
+    particleMat.onBeforeCompile = (shader) => {
+      patchInstancedParticleShader(shader);
+    };
+
+    const mesh = new THREE.InstancedMesh(geo, particleMat, PARTICLE_POOL_SIZE);
+    mesh.frustumCulled = false;
+    mesh.instanceMatrix.setUsage(THREE.DynamicDrawUsage);
+
+    // Initialize slot 0 so instanceColor exists and shader precompilation runs with USE_INSTANCING_COLOR
+    this.tmpMatrix.identity();
+    mesh.setMatrixAt(0, this.tmpMatrix);
+    mesh.setColorAt(0, this.tmpColor.setHex(0xffffff));
+    if (mesh.instanceColor) {
+      mesh.instanceColor.setUsage(THREE.DynamicDrawUsage);
+    }
+    this.particleOpacities[0] = 1;
+    mesh.count = 1;
+    mesh.visible = true;
+
+    for (let i = 0; i < PARTICLE_POOL_SIZE; i++) {
       this.particles.push({
-        mesh,
-        mat,
+        x: 0,
+        y: 0,
+        z: 0,
+        rx: 0,
+        ry: 0,
         vx: 0,
         vy: 0,
         vz: 0,
         life: 0,
         maxLife: 0.5,
         scale: 1,
-        gravity: 9
+        gravity: 9,
+        color: new THREE.Color(0xffffff)
       });
     }
+
+    return { mesh, opacityAttr };
   }
 
   private spawnParticles(
@@ -713,11 +1231,9 @@ export class SkyhopScene {
 
       const angle = (Math.PI * 2 * i) / count + Math.random() * 0.5;
       const mag = speed * (0.45 + Math.random() * 0.75);
-      p.mesh.position.set(
-        x + (Math.random() - 0.5) * 0.35,
-        y + Math.random() * 0.25,
-        z + (Math.random() - 0.5) * 0.35
-      );
+      p.x = x + (Math.random() - 0.5) * 0.35;
+      p.y = y + Math.random() * 0.25;
+      p.z = z + (Math.random() - 0.5) * 0.35;
       p.vx = Math.cos(angle) * mag;
       p.vy = upBoost + Math.random() * speed * 0.8;
       p.vz = Math.sin(angle) * mag;
@@ -725,10 +1241,7 @@ export class SkyhopScene {
       p.maxLife = p.life;
       p.scale = scale * (0.7 + Math.random() * 0.6);
       p.gravity = gravity;
-      p.mat.color.setHex(colorHex);
-      p.mat.opacity = 1;
-      p.mesh.scale.setScalar(p.scale);
-      p.mesh.visible = true;
+      p.color.setHex(colorHex);
     }
   }
 
@@ -767,63 +1280,68 @@ export class SkyhopScene {
   }
 
   private clearStageGroup(): void {
-    // Scene-owned materials are shared across stage builds and must not be disposed
-    const shared = new Set<THREE.Material>([
-      this.grassMat,
-      this.grassSideMat,
-      this.stoneTopMat,
-      this.stoneBodyMat,
-      this.underRockMat,
-      this.movingDeckMat
-    ]);
     const geometries = new Set<THREE.BufferGeometry>();
     const materials = new Set<THREE.Material>();
+    const instancedMeshes = new Set<THREE.InstancedMesh>();
+
     this.stageGroup.traverse((obj) => {
       if (!(obj instanceof THREE.Mesh)) return;
-      geometries.add(obj.geometry);
+      if (obj instanceof THREE.InstancedMesh) {
+        instancedMeshes.add(obj);
+      }
+      if (!this.sharedStageGeometries.has(obj.geometry)) {
+        geometries.add(obj.geometry);
+      }
       const mats = Array.isArray(obj.material) ? obj.material : [obj.material];
       for (const mat of mats) {
-        if (!shared.has(mat)) materials.add(mat);
+        if (!this.sharedStageMaterials.has(mat)) materials.add(mat);
       }
     });
+
+    for (const inst of instancedMeshes) {
+      inst.dispose();
+    }
     for (const geo of geometries) {
       geo.dispose();
     }
     for (const mat of materials) {
       mat.dispose();
     }
+
     while (this.stageGroup.children.length > 0) {
       const child = this.stageGroup.children[0];
       this.stageGroup.remove(child);
     }
+
     this.movingPlatforms = [];
     this.shards = [];
+    this.shardCrystalMesh = null;
+    this.shardHaloMesh = null;
     this.jumpPads = [];
     this.checkpoints = [];
-    this.portalGroup = null;
     this.portalVortex = null;
     this.portalRing = null;
   }
 
   private createPineTree(): THREE.Group {
     const tree = new THREE.Group();
-    const trunkMat = new THREE.MeshStandardMaterial({ color: 0x854d0e, roughness: 0.9 });
-    const leafMatA = new THREE.MeshStandardMaterial({ color: 0x15803d, roughness: 0.78, flatShading: true });
-    const leafMatB = new THREE.MeshStandardMaterial({ color: 0x16a34a, roughness: 0.75, flatShading: true });
 
-    const trunk = new THREE.Mesh(new THREE.CylinderGeometry(0.12, 0.18, 0.75, 7), trunkMat);
+    const trunk = new THREE.Mesh(
+      new THREE.CylinderGeometry(0.12, 0.18, 0.75, 7),
+      this.trunkMat
+    );
     trunk.position.y = 0.37;
     trunk.castShadow = true;
 
-    const tier1 = new THREE.Mesh(new THREE.ConeGeometry(0.85, 1.25, 7), leafMatA);
+    const tier1 = new THREE.Mesh(new THREE.ConeGeometry(0.85, 1.25, 7), this.leafMatA);
     tier1.position.y = 1.15;
     tier1.castShadow = true;
 
-    const tier2 = new THREE.Mesh(new THREE.ConeGeometry(0.66, 1.05, 7), leafMatB);
+    const tier2 = new THREE.Mesh(new THREE.ConeGeometry(0.66, 1.05, 7), this.leafMatB);
     tier2.position.y = 1.85;
     tier2.castShadow = true;
 
-    const tier3 = new THREE.Mesh(new THREE.ConeGeometry(0.42, 0.82, 7), leafMatA);
+    const tier3 = new THREE.Mesh(new THREE.ConeGeometry(0.42, 0.82, 7), this.leafMatA);
     tier3.position.y = 2.45;
     tier3.castShadow = true;
 
@@ -833,17 +1351,22 @@ export class SkyhopScene {
 
   private createStonePillar(height = 2.3): THREE.Group {
     const group = new THREE.Group();
-    const goldMat = new THREE.MeshStandardMaterial({ color: 0xf59e0b, roughness: 0.38, metalness: 0.35 });
 
     const base = new THREE.Mesh(new THREE.BoxGeometry(0.75, 0.24, 0.75), this.stoneTopMat);
     base.position.y = 0.12;
     base.castShadow = true;
 
-    const shaft = new THREE.Mesh(new THREE.CylinderGeometry(0.24, 0.28, height, 8), this.stoneBodyMat);
+    const shaft = new THREE.Mesh(
+      new THREE.CylinderGeometry(0.24, 0.28, height, 8),
+      this.stoneBodyMat
+    );
     shaft.position.y = 0.24 + height * 0.5;
     shaft.castShadow = true;
 
-    const band = new THREE.Mesh(new THREE.CylinderGeometry(0.29, 0.29, 0.16, 8), goldMat);
+    const band = new THREE.Mesh(
+      new THREE.CylinderGeometry(0.29, 0.29, 0.16, 8),
+      this.goldMat
+    );
     band.position.y = height - 0.15;
 
     const cap = new THREE.Mesh(new THREE.BoxGeometry(0.78, 0.22, 0.78), this.stoneTopMat);
@@ -918,13 +1441,7 @@ export class SkyhopScene {
       }
     } else {
       // Glowing cyan hover thruster crystal under moving platforms
-      const thrusterMat = new THREE.MeshStandardMaterial({
-        color: 0x22d3ee,
-        emissive: 0x06b6d4,
-        emissiveIntensity: 0.9,
-        roughness: 0.2
-      });
-      const thruster = new THREE.Mesh(new THREE.ConeGeometry(0.7, 0.9, 6), thrusterMat);
+      const thruster = new THREE.Mesh(this.thrusterGeo, this.thrusterMat);
       thruster.rotation.x = Math.PI;
       thruster.position.y = -h - 0.42;
       group.add(thruster);
@@ -962,120 +1479,146 @@ export class SkyhopScene {
     this.clearStageGroup();
     this.builtStageId = stage.id;
 
-    // Platforms (only freeze static platforms where def.motion is undefined)
+    const collector = new StaticBucketCollector();
+
+    // Platforms: merge purely static platforms into shared material/shadow buckets,
+    // keep moving platforms (def.motion !== undefined) dynamic with frozen rigid children.
     for (let i = 0; i < stage.platforms.length; i++) {
       const def = stage.platforms[i];
       const group = this.buildPlatformMesh(def);
       group.position.set(def.pos[0], def.pos[1], def.pos[2]);
-      const isStatic = configurePlatformMatrixPolicy(group, def);
-      this.stageGroup.add(group);
-      if (isStatic) {
-        group.updateMatrixWorld(true);
+
+      if (def.motion === undefined) {
+        collector.addObjectTree(group, this.sharedStageGeometries);
       } else {
+        configurePlatformMatrixPolicy(group, def);
+        for (const child of group.children) {
+          freezeStaticObject(child);
+        }
+        this.stageGroup.add(group);
         this.movingPlatforms.push({ index: i, group });
       }
     }
 
-    // Collectible amber shards
-    const crystalGeo = new THREE.OctahedronGeometry(0.42, 0);
-    const crystalMat = new THREE.MeshStandardMaterial({
-      color: 0xfbbf24,
-      emissive: 0xf59e0b,
-      emissiveIntensity: 0.65,
-      roughness: 0.18,
-      metalness: 0.32
-    });
-    const haloGeo = new THREE.TorusGeometry(0.62, 0.04, 8, 24);
-    const haloMat = new THREE.MeshBasicMaterial({
-      color: 0xfef08a,
-      transparent: true,
-      opacity: 0.72
-    });
-
+    // Collectible amber shards -> two InstancedMeshes (crystals + depth-sorted halos)
+    const shardCount = stage.shards.length;
+    if (shardCount > this.shardSortIndices.length) {
+      this.shardSortIndices = new Int32Array(shardCount);
+      this.shardSortYs = new Float32Array(shardCount);
+      this.shardSortDepths = new Float32Array(shardCount);
+    }
     stage.shards.forEach((s, idx) => {
-      const group = new THREE.Group();
-      group.position.set(s.pos[0], s.pos[1], s.pos[2]);
-
-      const crystal = new THREE.Mesh(crystalGeo, crystalMat);
-      crystal.scale.set(0.82, 1.38, 0.82);
-      crystal.castShadow = true;
-
-      const halo = new THREE.Mesh(haloGeo, haloMat);
-      halo.rotation.x = Math.PI * 0.42;
-
-      group.add(crystal, halo);
-      this.stageGroup.add(group);
-      this.shards.push({ id: s.id, group, crystal, halo, baseY: s.pos[1], phase: idx * 0.85 });
+      this.shards.push({
+        id: s.id,
+        x: s.pos[0],
+        baseY: s.pos[1],
+        z: s.pos[2],
+        phase: idx * 0.85
+      });
     });
+    if (shardCount > 0) {
+      const crystalMesh = new THREE.InstancedMesh(
+        this.crystalGeo,
+        this.crystalMat,
+        shardCount
+      );
+      crystalMesh.castShadow = true;
+      crystalMesh.frustumCulled = false;
+      crystalMesh.instanceMatrix.setUsage(THREE.DynamicDrawUsage);
+      this.stageGroup.add(crystalMesh);
+      freezeStaticLeaf(crystalMesh);
+      this.shardCrystalMesh = crystalMesh;
 
-    // Cyan jump pads
-    const baseMat = new THREE.MeshStandardMaterial({ color: 0x334155, roughness: 0.45, metalness: 0.45 });
-    const ringMat = new THREE.MeshStandardMaterial({
-      color: 0x22d3ee,
-      emissive: 0x06b6d4,
-      emissiveIntensity: 1.15,
-      roughness: 0.2
-    });
+      const haloMesh = new THREE.InstancedMesh(
+        this.haloGeo,
+        this.haloMat,
+        shardCount
+      );
+      haloMesh.frustumCulled = false;
+      haloMesh.instanceMatrix.setUsage(THREE.DynamicDrawUsage);
+      this.stageGroup.add(haloMesh);
+      freezeStaticLeaf(haloMesh);
+      this.shardHaloMesh = haloMesh;
+    }
 
+    // Cyan jump pads: merge static base/ring/core, keep pulsing ring dynamic
     stage.jumpPads.forEach((jp, idx) => {
-      const group = new THREE.Group();
-      group.position.set(jp.pos[0], jp.pos[1] + 0.06, jp.pos[2]);
+      const baseY = jp.pos[1] + 0.06;
+      const staticGroup = new THREE.Group();
+      staticGroup.position.set(jp.pos[0], baseY, jp.pos[2]);
 
-      const base = new THREE.Mesh(new THREE.CylinderGeometry(jp.radius * 0.88, jp.radius, 0.14, 20), baseMat);
+      const base = new THREE.Mesh(
+        new THREE.CylinderGeometry(jp.radius * 0.88, jp.radius, 0.14, 20),
+        this.jumpPadBaseMat
+      );
       base.receiveShadow = true;
 
-      const ring = new THREE.Mesh(new THREE.TorusGeometry(jp.radius * 0.68, 0.11, 10, 28), ringMat);
+      const ring = new THREE.Mesh(
+        new THREE.TorusGeometry(jp.radius * 0.68, 0.11, 10, 28),
+        this.jumpPadRingMat
+      );
       ring.rotation.x = Math.PI / 2;
       ring.position.y = 0.11;
 
-      const core = new THREE.Mesh(new THREE.CylinderGeometry(jp.radius * 0.45, jp.radius * 0.45, 0.16, 16), ringMat);
+      const core = new THREE.Mesh(
+        new THREE.CylinderGeometry(jp.radius * 0.45, jp.radius * 0.45, 0.16, 16),
+        this.jumpPadRingMat
+      );
       core.position.y = 0.04;
+
+      staticGroup.add(base, ring, core);
+      collector.addObjectTree(staticGroup, this.sharedStageGeometries);
 
       const pulseMat = new THREE.MeshBasicMaterial({
         color: 0x67e8f9,
         transparent: true,
         opacity: 0.75
       });
-      const pulseRing = new THREE.Mesh(new THREE.TorusGeometry(jp.radius * 0.72, 0.05, 8, 24), pulseMat);
+      const pulseRing = new THREE.Mesh(
+        new THREE.TorusGeometry(jp.radius * 0.72, 0.05, 8, 24),
+        pulseMat
+      );
       pulseRing.rotation.x = Math.PI / 2;
-      pulseRing.position.y = 0.35;
-
-      freezeStaticObject(base);
-      freezeStaticObject(ring);
-      freezeStaticObject(core);
-
-      group.add(base, ring, core, pulseRing);
-      freezeStaticObject(group);
-      this.stageGroup.add(group);
-      group.updateMatrixWorld(true);
-      this.jumpPads.push({ group, pulseRing, phase: idx * 1.4 });
+      pulseRing.position.set(jp.pos[0], baseY + 0.35, jp.pos[2]);
+      this.stageGroup.add(pulseRing);
+      this.jumpPads.push({ pulseRing, pulseMat, baseY, phase: idx * 1.4 });
     });
 
-    // Checkpoint obelisks
+    // Checkpoint obelisks: merge static plinth/obelisk, keep crystal dynamic and beacon hidden until active
     for (const cp of stage.checkpoints) {
-      const group = new THREE.Group();
-      group.position.set(cp.pos[0], cp.pos[1], cp.pos[2]);
+      const staticGroup = new THREE.Group();
+      staticGroup.position.set(cp.pos[0], cp.pos[1], cp.pos[2]);
 
-      const plinth = new THREE.Mesh(new THREE.CylinderGeometry(0.65, 0.82, 0.32, 8), this.stoneTopMat);
+      const plinth = new THREE.Mesh(
+        new THREE.CylinderGeometry(0.65, 0.82, 0.32, 8),
+        this.stoneTopMat
+      );
       plinth.position.y = 0.16;
       plinth.castShadow = true;
       plinth.receiveShadow = true;
 
-      const obelisk = new THREE.Mesh(new THREE.CylinderGeometry(0.22, 0.44, 1.85, 4), this.stoneBodyMat);
+      const obelisk = new THREE.Mesh(
+        new THREE.CylinderGeometry(0.22, 0.44, 1.85, 4),
+        this.stoneBodyMat
+      );
       obelisk.position.y = 1.24;
       obelisk.rotation.y = Math.PI / 4;
       obelisk.castShadow = true;
 
+      staticGroup.add(plinth, obelisk);
+      collector.addObjectTree(staticGroup, this.sharedStageGeometries);
+
       const crystalMatCp = new THREE.MeshStandardMaterial({
         color: 0x38bdf8,
         emissive: 0x0284c7,
-        emissiveIntensity: 0.7,
+        emissiveIntensity: 0.65,
         roughness: 0.2,
         metalness: 0.25
       });
       const crystal = new THREE.Mesh(new THREE.OctahedronGeometry(0.36, 0), crystalMatCp);
-      crystal.position.y = 2.58;
+      crystal.position.set(cp.pos[0], cp.pos[1] + 2.58, cp.pos[2]);
       crystal.scale.set(0.85, 1.35, 0.85);
+      this.stageGroup.add(crystal);
 
       const beaconMat = new THREE.MeshBasicMaterial({
         color: 0x34d399,
@@ -1083,80 +1626,80 @@ export class SkyhopScene {
         opacity: 0,
         depthWrite: false
       });
-      const beacon = new THREE.Mesh(new THREE.CylinderGeometry(0.18, 0.36, 5.2, 12, 1, true), beaconMat);
-      beacon.position.y = 2.9;
+      const beacon = new THREE.Mesh(
+        new THREE.CylinderGeometry(0.18, 0.36, 5.2, 12, 1, true),
+        beaconMat
+      );
+      beacon.position.set(cp.pos[0], cp.pos[1] + 2.9, cp.pos[2]);
+      beacon.visible = false;
+      this.stageGroup.add(beacon);
+      freezeStaticLeaf(beacon);
 
-      freezeStaticObject(plinth);
-      freezeStaticObject(obelisk);
-      freezeStaticObject(beacon);
-
-      group.add(plinth, obelisk, crystal, beacon);
-      freezeStaticObject(group);
-      this.stageGroup.add(group);
-      group.updateMatrixWorld(true);
       this.checkpoints.push({
         id: cp.id,
         crystal,
         crystalMat: crystalMatCp,
         beacon,
         beaconMat,
-        baseY: 2.58
+        baseY: cp.pos[1] + 2.58,
+        active: false
       });
     }
 
-    // Glowing Stage Goal Portal
-    const portal = new THREE.Group();
-    portal.position.set(stage.goal.pos[0], stage.goal.pos[1], stage.goal.pos[2]);
+    // Glowing Stage Goal Portal: merge static stone arch/step/posts, keep ring & vortex animated
+    {
+      const gx = stage.goal.pos[0];
+      const gy = stage.goal.pos[1];
+      const gz = stage.goal.pos[2];
 
-    const step = new THREE.Mesh(new THREE.CylinderGeometry(2.2, 2.5, 0.24, 16), this.stoneTopMat);
-    step.position.y = 0.12;
-    step.receiveShadow = true;
+      const staticGroup = new THREE.Group();
+      staticGroup.position.set(gx, gy, gz);
 
-    const archOuter = new THREE.Mesh(
-      new THREE.TorusGeometry(1.75, 0.26, 12, 32, Math.PI),
-      this.stoneTopMat
-    );
-    archOuter.position.y = 1.7;
-    archOuter.castShadow = true;
+      const step = new THREE.Mesh(
+        new THREE.CylinderGeometry(2.2, 2.5, 0.24, 16),
+        this.stoneTopMat
+      );
+      step.position.y = 0.12;
+      step.receiveShadow = true;
 
-    const leftPost = new THREE.Mesh(new THREE.BoxGeometry(0.54, 1.85, 0.56), this.stoneBodyMat);
-    leftPost.position.set(-1.75, 0.92, 0);
-    leftPost.castShadow = true;
-    const rightPost = new THREE.Mesh(new THREE.BoxGeometry(0.54, 1.85, 0.56), this.stoneBodyMat);
-    rightPost.position.set(1.75, 0.92, 0);
-    rightPost.castShadow = true;
+      const archOuter = new THREE.Mesh(
+        new THREE.TorusGeometry(1.75, 0.26, 12, 32, Math.PI),
+        this.stoneTopMat
+      );
+      archOuter.position.y = 1.7;
+      archOuter.castShadow = true;
 
-    const portalRingMat = new THREE.MeshStandardMaterial({
-      color: 0xfde047,
-      emissive: 0xf59e0b,
-      emissiveIntensity: 1.25,
-      roughness: 0.2,
-      metalness: 0.4
-    });
-    const portalRing = new THREE.Mesh(new THREE.TorusGeometry(1.42, 0.12, 12, 32), portalRingMat);
-    portalRing.position.y = 1.75;
+      const leftPost = new THREE.Mesh(
+        new THREE.BoxGeometry(0.54, 1.85, 0.56),
+        this.stoneBodyMat
+      );
+      leftPost.position.set(-1.75, 0.92, 0);
+      leftPost.castShadow = true;
+      const rightPost = new THREE.Mesh(
+        new THREE.BoxGeometry(0.54, 1.85, 0.56),
+        this.stoneBodyMat
+      );
+      rightPost.position.set(1.75, 0.92, 0);
+      rightPost.castShadow = true;
 
-    const vortexMat = new THREE.MeshBasicMaterial({
-      color: 0x38bdf8,
-      transparent: true,
-      opacity: 0.55,
-      side: THREE.DoubleSide
-    });
-    const vortex = new THREE.Mesh(new THREE.CircleGeometry(1.34, 28), vortexMat);
-    vortex.position.y = 1.75;
+      staticGroup.add(step, archOuter, leftPost, rightPost);
+      collector.addObjectTree(staticGroup, this.sharedStageGeometries);
 
-    freezeStaticObject(step);
-    freezeStaticObject(archOuter);
-    freezeStaticObject(leftPost);
-    freezeStaticObject(rightPost);
+      const portalRing = new THREE.Mesh(
+        new THREE.TorusGeometry(1.42, 0.12, 12, 32),
+        this.portalRingMat
+      );
+      portalRing.position.set(gx, gy + 1.75, gz);
 
-    portal.add(step, archOuter, leftPost, rightPost, portalRing, vortex);
-    freezeStaticObject(portal);
-    this.stageGroup.add(portal);
-    portal.updateMatrixWorld(true);
-    this.portalGroup = portal;
-    this.portalRing = portalRing;
-    this.portalVortex = vortex;
+      const vortex = new THREE.Mesh(new THREE.CircleGeometry(1.34, 28), this.vortexMat);
+      vortex.position.set(gx, gy + 1.75, gz);
+
+      this.stageGroup.add(portalRing, vortex);
+      this.portalRing = portalRing;
+      this.portalVortex = vortex;
+    }
+
+    collector.flushToGroup(this.stageGroup);
   }
 
   public render(state: SimState, dt: number): void {
@@ -1170,6 +1713,31 @@ export class SkyhopScene {
     }
 
     const t = state.elapsed;
+    const p = state.player;
+
+    // Update third-person camera first so matrixWorldInverse is exact for depth-sorting halos & particles
+    if (state.mode === "title") {
+      const swayX = Math.sin(t * 0.42) * 3.8;
+      const swayY = Math.cos(t * 0.35) * 0.55;
+      this.desiredCam.set(p.x + 2.2 + swayX, p.y + 6.4 + swayY, p.z + 10.6);
+      this.desiredLook.set(p.x + 0.6, p.y + 2.0, p.z - 9.0);
+    } else {
+      const lookAheadX = THREE.MathUtils.clamp(p.vx * 0.24, -2.2, 2.2);
+      const lookAheadZ = THREE.MathUtils.clamp(p.vz * 0.2, -2.5, 1.5);
+      this.desiredCam.set(p.x + lookAheadX * 0.55, p.y + 6.4, p.z + 10.6);
+      this.desiredLook.set(p.x + lookAheadX, p.y + 1.55, p.z - 4.8 + lookAheadZ);
+    }
+
+    const followAlpha = 1 - Math.exp(-dt * 6.5);
+    this.camPos.lerp(this.desiredCam, followAlpha);
+    this.camTarget.lerp(this.desiredLook, followAlpha);
+    this.camera.position.copy(this.camPos);
+    this.camera.lookAt(this.camTarget);
+    this.camera.updateMatrixWorld();
+    this.camera.matrixWorldInverse.copy(this.camera.matrixWorld).invert();
+    this.skyDome.position.copy(this.camPos);
+
+    const camInv = this.camera.matrixWorldInverse.elements;
 
     // Update dynamic platforms
     for (const entry of this.movingPlatforms) {
@@ -1179,24 +1747,82 @@ export class SkyhopScene {
       }
     }
 
-    // Update collectible shards
-    for (const s of this.shards) {
-      const collected = state.collectedShardIds.includes(s.id);
-      s.group.visible = !collected;
-      if (!collected) {
-        s.group.position.y = s.baseY + Math.sin(t * 2.8 + s.phase) * 0.22;
-        s.crystal.rotation.y = t * 2.1 + s.phase;
-        s.halo.rotation.z = -t * 1.6 + s.phase;
+    // Update collectible shards: compact uncollected shards into [0..activeCount - 1]
+    // with per-frame bob/spin and view-depth-sorted transparent halos.
+    if (this.shardCrystalMesh && this.shardHaloMesh) {
+      const collectedIds = state.collectedShardIds;
+      let activeCount = 0;
+
+      for (let i = 0; i < this.shards.length; i++) {
+        const s = this.shards[i];
+        if (collectedIds.includes(s.id)) continue;
+
+        const bobY = s.baseY + Math.sin(t * 2.8 + s.phase) * 0.22;
+
+        this.tmpPos.set(s.x, bobY, s.z);
+        this.tmpEuler.set(0, t * 2.1 + s.phase, 0, "XYZ");
+        this.tmpQuat.setFromEuler(this.tmpEuler);
+        this.tmpScale.set(0.82, 1.38, 0.82);
+        this.tmpMatrix.compose(this.tmpPos, this.tmpQuat, this.tmpScale);
+        this.shardCrystalMesh.setMatrixAt(activeCount, this.tmpMatrix);
+
+        const viewZ = camInv[2] * s.x + camInv[6] * bobY + camInv[10] * s.z + camInv[14];
+        this.shardSortIndices[activeCount] = i;
+        this.shardSortYs[activeCount] = bobY;
+        this.shardSortDepths[activeCount] = -viewZ;
+        activeCount += 1;
+      }
+
+      if (activeCount === 0) {
+        this.shardCrystalMesh.count = 0;
+        this.shardCrystalMesh.visible = false;
+        this.shardHaloMesh.count = 0;
+        this.shardHaloMesh.visible = false;
+      } else {
+        for (let i = 1; i < activeCount; i++) {
+          const idx = this.shardSortIndices[i];
+          const y = this.shardSortYs[i];
+          const depth = this.shardSortDepths[i];
+          let j = i - 1;
+          while (j >= 0 && this.shardSortDepths[j] < depth) {
+            this.shardSortIndices[j + 1] = this.shardSortIndices[j];
+            this.shardSortYs[j + 1] = this.shardSortYs[j];
+            this.shardSortDepths[j + 1] = this.shardSortDepths[j];
+            j -= 1;
+          }
+          this.shardSortIndices[j + 1] = idx;
+          this.shardSortYs[j + 1] = y;
+          this.shardSortDepths[j + 1] = depth;
+        }
+
+        this.tmpScale.set(1, 1, 1);
+        for (let slot = 0; slot < activeCount; slot++) {
+          const s = this.shards[this.shardSortIndices[slot]];
+          const bobY = this.shardSortYs[slot];
+          this.tmpPos.set(s.x, bobY, s.z);
+          this.tmpEuler.set(Math.PI * 0.42, 0, -t * 1.6 + s.phase, "XYZ");
+          this.tmpQuat.setFromEuler(this.tmpEuler);
+          this.tmpMatrix.compose(this.tmpPos, this.tmpQuat, this.tmpScale);
+          this.shardHaloMesh.setMatrixAt(slot, this.tmpMatrix);
+        }
+
+        this.shardCrystalMesh.count = activeCount;
+        this.shardCrystalMesh.visible = true;
+        this.shardCrystalMesh.instanceMatrix.needsUpdate = true;
+
+        this.shardHaloMesh.count = activeCount;
+        this.shardHaloMesh.visible = true;
+        this.shardHaloMesh.instanceMatrix.needsUpdate = true;
       }
     }
 
     // Update jump pad pulse rings
     for (const jp of this.jumpPads) {
       const cycle = (t * 1.45 + jp.phase) % 1;
-      jp.pulseRing.position.y = 0.18 + cycle * 1.15;
+      jp.pulseRing.position.y = jp.baseY + 0.18 + cycle * 1.15;
       const scale = 0.85 + cycle * 0.48;
       jp.pulseRing.scale.setScalar(scale);
-      (jp.pulseRing.material as THREE.MeshBasicMaterial).opacity = (1 - cycle) * 0.85;
+      jp.pulseMat.opacity = (1 - cycle) * 0.85;
     }
 
     // Update checkpoint obelisks
@@ -1204,36 +1830,48 @@ export class SkyhopScene {
       const active = state.activatedCheckpointIds.includes(cp.id);
       cp.crystal.position.y = cp.baseY + Math.sin(t * 3.0) * 0.14;
       cp.crystal.rotation.y = t * (active ? 3.4 : 1.3);
+      if (active !== cp.active) {
+        cp.active = active;
+        cp.beacon.visible = active;
+        if (active) {
+          cp.crystalMat.color.setHex(0x34d399);
+          cp.crystalMat.emissive.setHex(0x10b981);
+          cp.crystalMat.emissiveIntensity = 1.2;
+        } else {
+          cp.crystalMat.color.setHex(0x38bdf8);
+          cp.crystalMat.emissive.setHex(0x0284c7);
+          cp.crystalMat.emissiveIntensity = 0.65;
+          cp.beaconMat.opacity = 0;
+        }
+      }
       if (active) {
-        cp.crystalMat.color.setHex(0x34d399);
-        cp.crystalMat.emissive.setHex(0x10b981);
-        cp.crystalMat.emissiveIntensity = 1.2;
         cp.beaconMat.opacity = 0.24 + Math.sin(t * 4.5) * 0.08;
-      } else {
-        cp.crystalMat.color.setHex(0x38bdf8);
-        cp.crystalMat.emissive.setHex(0x0284c7);
-        cp.crystalMat.emissiveIntensity = 0.65;
-        cp.beaconMat.opacity = 0;
       }
     }
 
     // Animate goal portal
-    if (this.portalRing && this.portalVortex && this.portalGroup) {
+    if (this.portalRing && this.portalVortex) {
       this.portalRing.rotation.z = t * 1.4;
       const pulse = 0.94 + Math.sin(t * 3.6) * 0.07;
       this.portalVortex.scale.setScalar(pulse);
     }
 
-    // Drift clouds gently across the archipelago
-    for (const c of this.clouds) {
-      c.group.position.x += c.speed * dt;
-      if (c.group.position.x > c.maxX) {
-        c.group.position.x = c.minX;
+    // Drift instanced cloud puffs gently across the archipelago (X translation only)
+    const cloudArray = this.cloudMesh.instanceMatrix.array as Float32Array;
+    for (let i = 0; i < this.clouds.length; i++) {
+      const c = this.clouds[i];
+      c.x += c.speed * dt;
+      if (c.x > c.maxX) {
+        c.x = c.minX;
+      }
+      const end = c.startIndex + c.puffCount;
+      for (let k = c.startIndex; k < end; k++) {
+        cloudArray[k * 16 + 12] = c.x + this.cloudPuffLocalX[k];
       }
     }
+    this.cloudMesh.instanceMatrix.needsUpdate = true;
 
     // Update runner character pose and animations
-    const p = state.player;
     this.playerRoot.position.set(p.x, p.y, p.z);
     this.playerRoot.rotation.y = p.facingYaw;
 
@@ -1246,7 +1884,9 @@ export class SkyhopScene {
       this.playerVisual.rotation.x = this.doubleJumpSpin;
     } else {
       const horizSpeed = Math.hypot(p.vx, p.vz);
-      this.playerVisual.rotation.x = p.grounded ? Math.min(0.14, horizSpeed * 0.015) : -p.vy * 0.012;
+      this.playerVisual.rotation.x = p.grounded
+        ? Math.min(0.14, horizSpeed * 0.015)
+        : -p.vy * 0.012;
     }
 
     const runAmt = p.grounded ? Math.min(1, Math.hypot(p.vx, p.vz) / 4.5) : 0;
@@ -1256,7 +1896,8 @@ export class SkyhopScene {
       this.rightLegPivot.rotation.x = -swing;
       this.leftArmPivot.rotation.x = -swing * 0.9;
       this.rightArmPivot.rotation.x = swing * 0.9;
-      this.playerVisual.position.y = Math.abs(Math.cos(p.runCycle)) * 0.08 * runAmt + Math.sin(t * 3.2) * 0.02;
+      this.playerVisual.position.y =
+        Math.abs(Math.cos(p.runCycle)) * 0.08 * runAmt + Math.sin(t * 3.2) * 0.02;
     } else {
       const airPose = p.vy > 0 ? 0.55 : -0.35;
       this.leftLegPivot.rotation.x = airPose;
@@ -1266,36 +1907,86 @@ export class SkyhopScene {
       this.playerVisual.position.y = 0;
     }
 
-    this.scarfTail.rotation.x = 0.2 + Math.sin(t * 9.5 + p.runCycle) * 0.16 + (p.grounded ? 0 : 0.35);
+    this.scarfTail.rotation.x =
+      0.2 + Math.sin(t * 9.5 + p.runCycle) * 0.16 + (p.grounded ? 0 : 0.35);
 
     // Contact shadow blob directly beneath player on nearest platform
     const heightAbove = p.y - p.shadowY;
-    const validShadow = p.shadowY > stage.fallY + 0.5 && heightAbove >= -0.2 && heightAbove < 14;
+    const validShadow =
+      p.shadowY > stage.fallY + 0.5 && heightAbove >= -0.2 && heightAbove < 14;
     this.shadowBlob.visible = validShadow;
     if (validShadow) {
       this.shadowBlob.position.set(p.x, p.shadowY + 0.03, p.z);
       const scale = Math.max(0.35, 1.0 - heightAbove * 0.075);
       this.shadowBlob.scale.setScalar(scale);
-      (this.shadowBlob.material as THREE.MeshBasicMaterial).opacity = Math.max(0.15, 0.82 - heightAbove * 0.06);
+      (this.shadowBlob.material as THREE.MeshBasicMaterial).opacity = Math.max(
+        0.15,
+        0.82 - heightAbove * 0.06
+      );
     }
 
-    // Update particles
-    for (const part of this.particles) {
+    // Update and depth-sort instanced particles (back-to-front for depthWrite: true transparency)
+    let activeParticles = 0;
+    for (let i = 0; i < this.particles.length; i++) {
+      const part = this.particles[i];
       if (part.life <= 0) continue;
       part.life -= dt;
       if (part.life <= 0) {
-        part.mesh.visible = false;
+        part.life = 0;
         continue;
       }
       part.vy -= part.gravity * dt;
-      part.mesh.position.x += part.vx * dt;
-      part.mesh.position.y += part.vy * dt;
-      part.mesh.position.z += part.vz * dt;
-      part.mesh.rotation.x += dt * 5;
-      part.mesh.rotation.y += dt * 6;
-      const ratio = part.life / part.maxLife;
-      part.mat.opacity = ratio;
-      part.mesh.scale.setScalar(part.scale * (0.35 + ratio * 0.65));
+      part.x += part.vx * dt;
+      part.y += part.vy * dt;
+      part.z += part.vz * dt;
+      part.rx += dt * 5;
+      part.ry += dt * 6;
+
+      const viewZ = camInv[2] * part.x + camInv[6] * part.y + camInv[10] * part.z + camInv[14];
+      this.particleSortIndices[activeParticles] = i;
+      this.particleSortDepths[activeParticles] = -viewZ;
+      activeParticles += 1;
+    }
+
+    if (activeParticles === 0) {
+      this.particleMesh.count = 0;
+      this.particleMesh.visible = false;
+    } else {
+      for (let i = 1; i < activeParticles; i++) {
+        const idx = this.particleSortIndices[i];
+        const depth = this.particleSortDepths[i];
+        let j = i - 1;
+        while (j >= 0 && this.particleSortDepths[j] < depth) {
+          this.particleSortIndices[j + 1] = this.particleSortIndices[j];
+          this.particleSortDepths[j + 1] = this.particleSortDepths[j];
+          j -= 1;
+        }
+        this.particleSortIndices[j + 1] = idx;
+        this.particleSortDepths[j + 1] = depth;
+      }
+
+      for (let slot = 0; slot < activeParticles; slot++) {
+        const part = this.particles[this.particleSortIndices[slot]];
+        const ratio = part.life / part.maxLife;
+        const s = part.scale * (0.35 + ratio * 0.65);
+
+        this.tmpPos.set(part.x, part.y, part.z);
+        this.tmpEuler.set(part.rx, part.ry, 0, "XYZ");
+        this.tmpQuat.setFromEuler(this.tmpEuler);
+        this.tmpScale.set(s, s, s);
+        this.tmpMatrix.compose(this.tmpPos, this.tmpQuat, this.tmpScale);
+        this.particleMesh.setMatrixAt(slot, this.tmpMatrix);
+        this.particleMesh.setColorAt(slot, part.color);
+        this.particleOpacities[slot] = ratio;
+      }
+
+      this.particleMesh.count = activeParticles;
+      this.particleMesh.visible = true;
+      this.particleMesh.instanceMatrix.needsUpdate = true;
+      if (this.particleMesh.instanceColor) {
+        this.particleMesh.instanceColor.needsUpdate = true;
+      }
+      this.particleOpacityAttr.needsUpdate = true;
     }
 
     // Keep shadow-casting sun centered around the player
@@ -1303,29 +1994,6 @@ export class SkyhopScene {
     this.sunLight.target.position.set(p.x, p.y, p.z - 6);
     this.sunLight.target.updateMatrixWorld();
 
-    // Smooth third-person follow camera with subtle look-ahead (scenic gentle pan on title)
-    const desiredCam = new THREE.Vector3();
-    const desiredLook = new THREE.Vector3();
-
-    if (state.mode === "title") {
-      const swayX = Math.sin(t * 0.42) * 3.8;
-      const swayY = Math.cos(t * 0.35) * 0.55;
-      desiredCam.set(p.x + 2.2 + swayX, p.y + 6.4 + swayY, p.z + 10.6);
-      desiredLook.set(p.x + 0.6, p.y + 2.0, p.z - 9.0);
-    } else {
-      const lookAheadX = THREE.MathUtils.clamp(p.vx * 0.24, -2.2, 2.2);
-      const lookAheadZ = THREE.MathUtils.clamp(p.vz * 0.2, -2.5, 1.5);
-      desiredCam.set(p.x + lookAheadX * 0.55, p.y + 6.4, p.z + 10.6);
-      desiredLook.set(p.x + lookAheadX, p.y + 1.55, p.z - 4.8 + lookAheadZ);
-    }
-
-    const followAlpha = 1 - Math.exp(-dt * 6.5);
-    this.camPos.lerp(desiredCam, followAlpha);
-    this.camTarget.lerp(desiredLook, followAlpha);
-    this.camera.position.copy(this.camPos);
-    this.camera.lookAt(this.camTarget);
-
-    this.skyDome.position.copy(this.camPos);
     this.renderer.render(this.scene, this.camera);
   }
 }

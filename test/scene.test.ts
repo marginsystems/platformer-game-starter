@@ -8,6 +8,7 @@ import {
   MAX_PORTRAIT_CAMERA_FOV,
   configurePlatformMatrixPolicy,
   freezeStaticObject,
+  patchInstancedParticleShader,
   resolveCameraFov
 } from "../src/scene.js";
 
@@ -199,4 +200,64 @@ test("frozen static parent container still allows animated children to update wo
   assert.ok(Math.abs(ringPos.y - 3.25) < 1e-5);
   assert.ok(Math.abs(ringPos.z - -10) < 1e-5);
   assert.ok(Math.abs(ringScale.x - 1.3) < 1e-5);
+});
+
+test("freezing scene and stageGroup prevents force=true matrixWorld cascade onto frozen static meshes", () => {
+  const scene = new THREE.Scene();
+  const stageGroup = new THREE.Group();
+  const staticMesh = new THREE.Mesh(new THREE.BoxGeometry(1, 1, 1));
+  staticMesh.position.set(3, 1, -5);
+  const movingGroup = new THREE.Group();
+  const movingChild = new THREE.Mesh(new THREE.BoxGeometry(1, 1, 1));
+  movingChild.position.set(0, -0.5, 0);
+  freezeStaticObject(movingChild);
+  movingGroup.add(movingChild);
+
+  stageGroup.add(staticMesh, movingGroup);
+  scene.add(stageGroup);
+  freezeStaticObject(staticMesh);
+  freezeStaticObject(stageGroup);
+  freezeStaticObject(scene);
+  scene.updateMatrixWorld(true);
+
+  let staticMultiplyCalls = 0;
+  const origMultiply = staticMesh.matrixWorld.multiplyMatrices.bind(staticMesh.matrixWorld);
+  staticMesh.matrixWorld.multiplyMatrices = (a, b) => {
+    staticMultiplyCalls += 1;
+    return origMultiply(a, b);
+  };
+
+  // Next frames update movingGroup + its frozen child without triggering staticMesh matrixWorld updates
+  movingGroup.position.set(2, 4, -8);
+  scene.updateMatrixWorld();
+  assert.equal(staticMultiplyCalls, 0, "frozen static mesh skipped matrixWorld multiply");
+
+  const childWorld = new THREE.Vector3();
+  movingChild.getWorldPosition(childWorld);
+  assert.ok(Math.abs(childWorld.x - 2) < 1e-5);
+  assert.ok(Math.abs(childWorld.y - 3.5) < 1e-5);
+  assert.ok(Math.abs(childWorld.z - -8) < 1e-5);
+});
+
+test("patchInstancedParticleShader injects aOpacity cleanly into MeshBasicMaterial shaders and validates anchors", () => {
+  const shader = {
+    vertexShader: THREE.ShaderLib.basic.vertexShader,
+    fragmentShader: THREE.ShaderLib.basic.fragmentShader
+  };
+  patchInstancedParticleShader(shader);
+
+  assert.ok(shader.vertexShader.includes("attribute float aOpacity;"));
+  assert.ok(shader.vertexShader.includes("varying float vInstanceOpacity;"));
+  assert.ok(shader.vertexShader.includes("vInstanceOpacity = aOpacity;"));
+  assert.ok(shader.fragmentShader.includes("varying float vInstanceOpacity;"));
+  assert.ok(shader.fragmentShader.includes("diffuseColor.a *= vInstanceOpacity;"));
+
+  assert.throws(
+    () =>
+      patchInstancedParticleShader({
+        vertexShader: "void main() {}",
+        fragmentShader: "void main() {}"
+      }),
+    /Unexpected MeshBasicMaterial shader anchors/
+  );
 });

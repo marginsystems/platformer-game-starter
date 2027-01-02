@@ -30,6 +30,7 @@ export interface FrameLifecycleOptions {
   onFrame: (dt: number, now: number) => void;
   onDispose: () => void;
   onPause?: () => void;
+  onResume?: () => void;
   onContextLost?: () => void;
   onContextRestored?: () => void;
   minDt?: number;
@@ -126,10 +127,13 @@ export class FrameLifecycleController {
     this.lastFrameTime = null;
   }
 
-  private resumeIfReady(): void {
+  private resumeIfReady(notifyResume = false): void {
     if (!this.canRunFrame() || this.rafId !== null) return;
     this.lastFrameTime = null;
     this.scheduleNextFrame();
+    if (notifyResume) {
+      this.options.onResume?.();
+    }
   }
 
   private scheduleNextFrame(): void {
@@ -161,7 +165,7 @@ export class FrameLifecycleController {
       this.options.onPause?.();
     } else {
       this.pageHidden = false;
-      this.resumeIfReady();
+      this.resumeIfReady(true);
     }
   };
 
@@ -178,7 +182,7 @@ export class FrameLifecycleController {
     if (this.disposed) return;
     this.contextLost = false;
     this.options.onContextRestored?.();
-    this.resumeIfReady();
+    this.resumeIfReady(true);
   };
 
   private readonly handlePageHide = (event: LifecycleEventLike): void => {
@@ -195,7 +199,7 @@ export class FrameLifecycleController {
   private readonly handlePageShow = (): void => {
     if (this.disposed) return;
     this.pageHidden = false;
-    this.resumeIfReady();
+    this.resumeIfReady(true);
   };
 }
 
@@ -222,6 +226,7 @@ export interface SceneObjectLike {
   material?: unknown;
   shadow?: { map?: DisposableLike | null } | null;
   isLight?: boolean;
+  isInstancedMesh?: boolean;
   dispose?: () => void;
 }
 
@@ -233,8 +238,17 @@ export interface SceneLike {
 }
 
 export interface DisposeSceneOptions {
+  extraGeometries?: readonly unknown[];
   extraMaterials?: readonly unknown[];
   extraTextures?: readonly unknown[];
+}
+
+function isDisposableLike(value: unknown): value is DisposableLike {
+  return (
+    typeof value === "object" &&
+    value !== null &&
+    typeof (value as { dispose?: unknown }).dispose === "function"
+  );
 }
 
 function isTextureLike(value: unknown): value is DisposableLike {
@@ -302,6 +316,7 @@ export function disposeThreeResources(
   const geometries = new Set<DisposableLike>();
   const materials = new Set<DisposableLike>();
   const textures = new Set<DisposableLike>();
+  const instancedMeshes = new Set<DisposableLike>();
   const lights = new Set<DisposableLike>();
   const shadowMaps = new Set<DisposableLike>();
 
@@ -323,6 +338,9 @@ export function disposeThreeResources(
         collectMaterialAndTextures(obj.material, materials, textures);
       }
     }
+    if (obj.isInstancedMesh && typeof obj.dispose === "function") {
+      instancedMeshes.add(obj as DisposableLike);
+    }
     if (obj.isLight && typeof obj.dispose === "function") {
       lights.add(obj as DisposableLike);
     } else if (obj.shadow?.map && typeof obj.shadow.map.dispose === "function") {
@@ -330,6 +348,13 @@ export function disposeThreeResources(
     }
   });
 
+  if (options?.extraGeometries) {
+    for (const geo of options.extraGeometries) {
+      if (isDisposableLike(geo)) {
+        geometries.add(geo);
+      }
+    }
+  }
   if (options?.extraMaterials) {
     for (const mat of options.extraMaterials) {
       collectMaterialAndTextures(mat, materials, textures);
@@ -341,6 +366,9 @@ export function disposeThreeResources(
     }
   }
 
+  for (const inst of instancedMeshes) {
+    inst.dispose();
+  }
   for (const geo of geometries) {
     geo.dispose();
   }

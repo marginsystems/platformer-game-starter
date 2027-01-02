@@ -298,3 +298,30 @@ test("stage goal progression advances through all 3 stages to victory and pause/
   assert.equal(state.stageIndex, 0);
   assert.equal(state.score, 0);
 });
+
+test("stepSim updates platformPoses in place matching pure samplePlatformPose across all moving axes", () => {
+  for (let stageIdx = 0; stageIdx < STAGES.length; stageIdx++) {
+    const state = createInitialState(DEFAULT_CONFIG, STAGES, "playing");
+    if (stageIdx > 0) {
+      // Advance directly via stepSim after reaching stage
+      state.stageIndex = stageIdx;
+      state.platformPoses = STAGES[stageIdx].platforms.map((plat) => samplePlatformPose(plat, 0));
+    }
+    const stage = getCurrentStage(state);
+    const initialArrayRef = state.platformPoses;
+    const initialItemRefs = state.platformPoses.slice();
+
+    stepFrames(state, 45, () => IDLE_INPUT, 1 / 60);
+
+    assert.equal(state.platformPoses, initialArrayRef, "platformPoses array is reused in place");
+    for (let i = 0; i < stage.platforms.length; i++) {
+      assert.equal(
+        state.platformPoses[i],
+        initialItemRefs[i],
+        `stage ${stage.id} pose[${i}] object reused in place`
+      );
+      const expected = samplePlatformPose(stage.platforms[i], state.elapsed);
+      assert.deepEqual(state.platformPoses[i], expected);
+    }
+  }
+});

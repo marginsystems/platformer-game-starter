@@ -92,6 +92,7 @@ function createHarness(initialHidden = false) {
 
   const frameDts: number[] = [];
   let pauseCount = 0;
+  let resumeCount = 0;
   let disposeCount = 0;
   let contextLostCount = 0;
   let contextRestoredCount = 0;
@@ -107,6 +108,9 @@ function createHarness(initialHidden = false) {
     },
     onPause: () => {
       pauseCount += 1;
+    },
+    onResume: () => {
+      resumeCount += 1;
     },
     onDispose: () => {
       disposeCount += 1;
@@ -127,6 +131,9 @@ function createHarness(initialHidden = false) {
     frameDts,
     get pauseCount() {
       return pauseCount;
+    },
+    get resumeCount() {
+      return resumeCount;
     },
     get disposeCount() {
       return disposeCount;
@@ -476,4 +483,81 @@ test("disposeThreeResources handles already-lost contexts and throwing WEBGL_los
       })
     });
   });
+});
+
+test("FrameLifecycleController fires onResume on visibility, bfcache, and context-restore transitions without duplicates", () => {
+  const h = createHarness(false);
+  h.controller.start();
+  assert.equal(h.resumeCount, 0, "initial start() does not fire onResume");
+
+  // Hide -> show fires onResume once; redundant visibilitychange does not duplicate
+  h.doc.hidden = true;
+  h.doc.dispatch("visibilitychange");
+  h.doc.hidden = false;
+  h.doc.dispatch("visibilitychange");
+  h.doc.dispatch("visibilitychange");
+  assert.equal(h.resumeCount, 1);
+
+  // bfcache pagehide(persisted: true) -> pageshow + visibilitychange fires onResume once
+  h.win.dispatch("pagehide", { persisted: true });
+  h.win.dispatch("pageshow", { persisted: true });
+  h.doc.dispatch("visibilitychange");
+  assert.equal(h.resumeCount, 2);
+
+  // webglcontextlost -> webglcontextrestored while visible fires onResume once
+  h.canvas.dispatch("webglcontextlost", { preventDefault: () => {} });
+  h.canvas.dispatch("webglcontextrestored");
+  assert.equal(h.resumeCount, 3);
+
+  // webglcontextrestored while hidden waits until tab is visible again
+  h.canvas.dispatch("webglcontextlost", { preventDefault: () => {} });
+  h.doc.hidden = true;
+  h.doc.dispatch("visibilitychange");
+  h.canvas.dispatch("webglcontextrestored");
+  assert.equal(h.resumeCount, 3, "does not fire onResume while hidden");
+
+  h.doc.hidden = false;
+  h.doc.dispatch("visibilitychange");
+  assert.equal(h.resumeCount, 4);
+});
+
+test("disposeThreeResources disposes InstancedMesh instances and extraGeometries exactly once", () => {
+  const scene = new THREE.Scene();
+  const counts = {
+    instDispose: 0,
+    instGeo: 0,
+    instMat: 0,
+    extraGeo: 0
+  };
+
+  const track = <T extends { dispose: () => void }>(obj: T, key: keyof typeof counts): T => {
+    const orig = obj.dispose.bind(obj);
+    obj.dispose = () => {
+      counts[key] += 1;
+      orig();
+    };
+    return obj;
+  };
+
+  const instGeo = track(new THREE.OctahedronGeometry(0.4, 0), "instGeo");
+  const instMat = track(new THREE.MeshBasicMaterial({ color: 0xffffff }), "instMat");
+  const instMesh = track(new THREE.InstancedMesh(instGeo, instMat, 8), "instDispose");
+  const extraGeo = track(new THREE.ConeGeometry(0.5, 1, 6), "extraGeo");
+  scene.add(instMesh);
+
+  disposeThreeResources(
+    scene,
+    {
+      dispose: () => {},
+      getContext: () => null
+    },
+    {
+      extraGeometries: [instGeo, extraGeo]
+    }
+  );
+
+  assert.equal(counts.instDispose, 1, "InstancedMesh.dispose() called once");
+  assert.equal(counts.instGeo, 1, "shared InstancedMesh geometry disposed once");
+  assert.equal(counts.instMat, 1, "InstancedMesh material disposed once");
+  assert.equal(counts.extraGeo, 1, "extraGeometry disposed once");
 });

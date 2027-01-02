@@ -352,3 +352,54 @@ test("HudController dirty-checks stage_clear and victory overlay stats across un
   h.hud.sync(state, true);
   assert.equal(h.totalTextWrites(), 0, "sync after dispose writes nothing");
 });
+
+test("HudController clearTouchActive clears pressed states and timer short-circuit matches exact toFixed(1) near .x5 boundaries", (t) => {
+  const h = createHudHarness(t);
+  const state = createInitialState(DEFAULT_CONFIG, STAGES, "playing");
+
+  // clearTouchActive removes active class only from active touch buttons
+  h.touchDirs[0].classList.add("active");
+  h.get("touch-jump").classList.add("active");
+  h.resetCounters();
+  for (const btn of h.touchDirs) {
+    btn.classList.addCalls = 0;
+    btn.classList.removeCalls = 0;
+  }
+
+  h.hud.clearTouchActive();
+  assert.equal(h.touchDirs[0].classList.contains("active"), false);
+  assert.equal(h.touchDirs[0].classList.removeCalls, 1);
+  assert.equal(h.touchDirs[1].classList.removeCalls, 0);
+  assert.equal(h.get("touch-jump").classList.contains("active"), false);
+  assert.equal(h.get("touch-jump").classList.removeCalls, 1);
+
+  // Calling again performs zero DOM writes
+  h.hud.clearTouchActive();
+  assert.equal(h.touchDirs[0].classList.removeCalls, 1);
+  assert.equal(h.get("touch-jump").classList.removeCalls, 1);
+
+  // Verify exact toFixed(1) parity across tricky .x5 IEEE-754 boundaries (including 0.15)
+  const samples = [0, 0.049, 0.05, 0.149, 0.15, 0.151, 0.21, 0.249, 0.25, 1.35, 35.85, 35.86];
+  for (const sample of samples) {
+    state.stageTime = sample;
+    h.hud.sync(state, false);
+    assert.equal(
+      h.get("hud-timer").textContent,
+      `${sample.toFixed(1)}s`,
+      `timer formatted accurately at ${sample}`
+    );
+  }
+
+  // Direct jump 0.0 -> 0.15 -> 0.21 must never drift tenths tracking
+  state.stageTime = 0;
+  h.hud.sync(state, false);
+  assert.equal(h.get("hud-timer").textContent, "0.0s");
+  state.stageTime = 0.15;
+  h.hud.sync(state, false);
+  assert.equal(h.get("hud-timer").textContent, `${(0.15).toFixed(1)}s`);
+  state.stageTime = 0.21;
+  h.hud.sync(state, false);
+  assert.equal(h.get("hud-timer").textContent, "0.2s");
+
+  h.hud.dispose();
+});
